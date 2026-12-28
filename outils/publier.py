@@ -36,3 +36,4 @@ with open(cible, "rb") as f:
     code = base64.b32encode(hashlib.sha256(f.read()).digest()).decode()[:20]
 print("Version %s prête : %s" % (version, cible))
 print("Code de contrôle : " + "-".join(code[i:i + 4] for i in range(0, 20, 4)))
+print("Lien à donner : <adresse du NAS>/#/maj/%s/%s" % (version, "-".join(code[i:i + 4] for i in range(0, 20, 4))))

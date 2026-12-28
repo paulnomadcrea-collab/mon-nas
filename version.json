@@ -1,8 +1,7 @@
 {
- "version": "2.5",
+ "version": "2.6",
  "notes": [
-  "Envoi de trois fichiers à la fois : les lots de photos partent nettement plus vite, surtout de loin",
-  "Vitesse et temps restant affichés pendant l'envoi",
-  "La place des envois en cours est réservée : le disque ne peut plus être rempli par plusieurs envois simultanés"
+  "Mise à jour simplifiée : un lien, ton mot de passe, et c'est installé",
+  "Si le NAS n'arrive pas à joindre GitHub, ton appareil télécharge la version à sa place"
  ]
 }

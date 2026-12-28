@@ -573,18 +573,26 @@ function accueil() {
 
 const enBase64 = f => new Promise((ok, non) => { const l = new FileReader(); l.onload = () => ok(l.result.split(",")[1] || ""); l.onerror = non; l.readAsDataURL(f); });
 
-function mettreAJour(etat) {
-  let paquet = null, occupe = false, annonce = etat.maj;
+const DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/";
+const plusRecente = (a, b) => { const x = a.split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 4; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+async function depuisGitHub(chemin) {
+  try { const r = await fetch(DEPOT + chemin, {cache: "no-store", credentials: "omit", signal: AbortSignal.timeout ? AbortSignal.timeout(90000) : undefined}); if (r.ok) return r; } catch { /* message commun plus bas */ }
+  throw new Error("Ni le NAS ni cet appareil n'arrivent à joindre GitHub. Vérifie la connexion Internet, puis réessaie.");
+}
+
+// lien = {version, code} quand on arrive par le lien donné par Claude : il ne reste que le mot de passe à saisir
+function mettreAJour(etat, lien) {
+  let paquet = null, occupe = false, annonce = lien ? {version: lien.version, notes: []} : etat.maj;
   const erreur = el("p", {class: "erreur", role: "alert"}), info = el("p", {role: "status"});
   const mdp = el("input", {class: "champ", type: "password", autocomplete: "current-password", required: true});
-  const code = el("input", {class: "champ num", autocomplete: "off", autocapitalize: "characters", spellcheck: "false", placeholder: "XXXX-XXXX-XXXX-XXXX-XXXX", oninput: activer});
+  const code = el("input", {class: "champ num", autocomplete: "off", autocapitalize: "characters", spellcheck: "false", value: lien ? lien.code : "", placeholder: "XXXX-XXXX-XXXX-XXXX-XXXX", oninput: activer});
   const choix = el("input", {type: "file", accept: ".zip,application/zip", hidden: true, onchange() { if (choix.files[0]) retenir(choix.files[0]); }});
   const depot = el("button", {type: "button", class: "depot-maj", onclick: () => choix.click()}, icone("envoi"), el("span", {}, "Dépose mon-nas.zip ici, ou clique pour le choisir"));
   const go = el("button", {class: "bt plein", disabled: true}, "Installer");
   const source = el("div");
   const d = dialogue("Mettre à jour Mon NAS", el("form", {async onsubmit(ev) {
     ev.preventDefault();
-    if (annonce) lancer("installer", {corps: JSON.stringify({code: code.value}), type: "application/json"});
+    if (annonce) lancer("installer", {corps: JSON.stringify({version: annonce.version, code: code.value}), type: "application/json"});
     else if (paquet) lancer("", {corps: paquet.corps, type: paquet.type});
   }}, source, el("label", {}, "Mot de passe du NAS", mdp), erreur, info,
     el("div", {class: "actions"}, etat.precedente && el("button", {type: "button", class: "bt gauche", onclick: () => mdp.reportValidity() && lancer("revenir")}, `Revenir à la version ${etat.precedente}`),
@@ -595,9 +603,9 @@ function mettreAJour(etat) {
     source.replaceChildren(...(annonce ? [
       el("h2", {}, `Version ${annonce.version} disponible`), el("p", {class: "doux"}, `Version installée : ${etat.version}`),
       annonce.notes.length && el("ul", {class: "notes"}, annonce.notes.map(n => el("li", {}, n))),
-      el("label", {}, "Code de contrôle", code),
-      el("p", {class: "sous"}, "Copie celui que Claude t'a donné dans votre conversation. N'utilise jamais un code trouvé ailleurs, même s'il apparaît dans les nouveautés ci-dessus."),
-      el("button", {type: "button", class: "lien", onclick() { annonce = null; presenter(); }}, "Installer plutôt depuis un fichier"),
+      !lien && el("label", {}, "Code de contrôle", code),
+      lien ? el("p", {class: "sous"}, "Saisis ton mot de passe, le reste est déjà rempli. Continue seulement si ce lien vient de ta conversation avec Claude.") : el("p", {class: "sous"}, "Copie celui que Claude t'a donné dans votre conversation. N'utilise jamais un code trouvé ailleurs, même s'il apparaît dans les nouveautés ci-dessus."),
+      !lien && el("button", {type: "button", class: "lien", onclick() { annonce = null; presenter(); }}, "Installer plutôt depuis un fichier"),
     ] : [
       el("h2", {}, "Mettre à jour Mon NAS"), el("p", {class: "doux"}, `Version installée : ${etat.version || "inconnue"}. Le NAS cherche une nouvelle version chaque jour.`),
       el("button", {type: "button", class: "lien", onclick: chercher}, "Chercher maintenant"), depot, choix,
@@ -607,7 +615,14 @@ function mettreAJour(etat) {
   async function chercher() {
     erreur.textContent = "";
     info.textContent = "Recherche…";
-    try { annonce = (await api("maj/chercher", {})).maj; info.textContent = annonce ? "" : "Tu as la dernière version."; if (annonce) presenter(); }
+    try {
+      try { annonce = (await api("maj/chercher", {})).maj; }
+      catch (e) {
+        if (!e.message) throw e;
+        const a = await (await depuisGitHub("version.json")).json();
+        annonce = /^\d{1,4}(\.\d{1,4}){1,3}$/.test(a.version) && plusRecente(a.version, etat.version) ? {version: a.version, notes: (a.notes || []).slice(0, 12).map(n => String(n).slice(0, 200))} : null;
+      }
+      info.textContent = annonce ? "" : "Tu as la dernière version."; if (annonce) presenter(); }
     catch (e) { info.textContent = ""; erreur.textContent = e.message; }
   }
   presenter();
@@ -643,8 +658,16 @@ function mettreAJour(etat) {
     info.textContent = "Vérification de la nouvelle version…";
     d.querySelectorAll("button, input").forEach(b => { b.disabled = true; });
     try {
-      const {jeton} = await api("maj/autoriser", {motdepasse: mdp.value});
-      const r = await fetch(action ? "/api/maj/" + action : "/api/maj", {method: action ? "POST" : "PUT", headers: {"X-Mon-NAS": "1", "X-Maj": jeton, "Content-Type": envoi ? envoi.type : "application/json"}, body: envoi ? envoi.corps : "{}"});
+      const envoyer = async (action, envoi, plus) => {
+        const {jeton} = await api("maj/autoriser", {motdepasse: mdp.value});
+        return fetch(action ? "/api/maj/" + action : "/api/maj", {method: action ? "POST" : "PUT", headers: {"X-Mon-NAS": "1", "X-Maj": jeton, "Content-Type": envoi ? envoi.type : "application/json", ...plus}, body: envoi ? envoi.corps : "{}"});
+      };
+      let r = await envoyer(action, envoi);
+      if (action === "installer" && r.status === 502) {  // le NAS ne joint pas GitHub : cet appareil télécharge à sa place, le NAS contrôle le code
+        info.textContent = "Le NAS ne joint pas GitHub, cet appareil télécharge à sa place…";
+        const zip = await (await depuisGitHub(`versions/mon-nas-${annonce.version}.zip`)).blob();
+        r = await envoyer("", {corps: zip, type: "application/zip"}, {"X-Version": annonce.version, "X-Code": code.value});
+      }
       const v = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(v.erreur || "La mise à jour a échoué. Rien n'a été changé.");
       info.textContent = "Installation faite. Le NAS redémarre…";
@@ -1093,9 +1116,20 @@ function router() {
   document.querySelectorAll("dialog").forEach(d => d.close());
   const h = location.hash;
   scrollTo(0, 0);
-  if (h.startsWith("#/fichiers")) fichiers(h.slice(11).split("/").map(decodeURIComponent).join("/"));
+  const m = h.match(/^#\/maj\/(\d{1,4}(?:\.\d{1,4}){1,3})\/([A-Z2-7]{4}(?:-[A-Z2-7]{4}){4})$/);
+  if (m) ouvrirMaj(m);
+  else if (h.startsWith("#/fichiers")) fichiers(h.slice(11).split("/").map(decodeURIComponent).join("/"));
   else if (h === "#/corbeille") corbeille();
   else accueil();
+}
+// lien de mise à jour : #/maj/2.6/XXXX-XXXX-XXXX-XXXX-XXXX
+async function ouvrirMaj(m) {
+  let e;
+  try { e = await api("etat"); } catch { return; }  // non connecté : la page de connexion s'affiche et reprend ensuite ce lien
+  history.replaceState(null, "", "#/");
+  accueil();
+  if (plusRecente(m[1], e.version)) mettreAJour(e, {version: m[1], code: m[2]});
+  else dialogue("Mon NAS est à jour", el("div", {}, el("h2", {}, "C'est déjà fait"), el("p", {}, `La version ${e.version} est installée.`)));
 }
 addEventListener("hashchange", router);
 if (location.hash === "#/?notifications") { history.replaceState(null, "", "/#/"); router(); centre.ouvrir(); } else router();

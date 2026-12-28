@@ -35,7 +35,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.5"
+VERSION = "2.6"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -857,7 +857,7 @@ def essayer_version(dossier):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          env=dict(os.environ, MON_NAS_DONNEES=DONNEES, PYTHONDONTWRITEBYTECODE="1"))
     try:
-        for _ in range(40):
+        for _ in range(120):  # un vieux Mac chargé peut mettre du temps à démarrer Python
             time.sleep(.25)
             if p.poll() is not None:
                 return False
@@ -926,13 +926,19 @@ def installer_version(source):
 
 def telecharger(chemin, maximum):
     """Lit un fichier du dépôt avec curl, qui utilise les certificats de macOS. Aucune redirection suivie."""
-    try:
-        p = subprocess.run(["curl", "-q", "-fsS", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "10",
-                            "--max-time", "90", "--max-filesize", str(maximum), DEPOT + chemin],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=100)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return p.stdout if p.returncode == 0 and len(p.stdout) <= maximum else None
+    for essai in range(2):
+        try:
+            p = subprocess.run(["curl", "-q", "-fsS", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "8",
+                                "--max-time", "60", "--max-filesize", str(maximum), DEPOT + chemin],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=70)
+        except (OSError, subprocess.SubprocessError) as e:
+            print("Téléchargement de %s : %s" % (chemin, type(e).__name__), flush=True)
+            return None
+        if p.returncode == 0 and len(p.stdout) <= maximum:
+            return p.stdout
+        print("Téléchargement de %s : %s" % (chemin, p.stderr.decode("utf-8", "replace").strip()[:300]), flush=True)
+        time.sleep(1)
+    return None
 
 
 def numero(version):
@@ -973,20 +979,28 @@ class Nouveautes:
         return True
 
 
-def installer_annonce(code):
-    annonce = nouveautes.annonce
-    if not annonce:
-        raise Erreur(404, "Il n'y a pas de nouvelle version à installer.")
-    corps = telecharger("versions/mon-nas-%s.zip" % annonce["version"], TAILLE_MAJ)
+def verifier_code(corps, code, version):
+    """Le code, donné hors de GitHub, désigne un seul paquet. Peu importe donc par où ce paquet est arrivé."""
+    if not re.match(r"^\d{1,4}(\.\d{1,4}){1,3}$", version):
+        raise Erreur(400, "Ce numéro de version n'est pas valable.")
+    if numero(version) <= numero(VERSION):
+        raise Erreur(409, "La version %s est déjà installée." % VERSION)
     if corps is None:
-        raise Erreur(502, "Le téléchargement depuis GitHub a échoué. Réessaie plus tard.")
+        return
     saisi = re.sub(r"[^A-Z2-7]", "", str(code).upper())
     if not hmac.compare_digest(saisi.encode(), code_controle(corps).encode()):
-        print("%s Code de contrôle refusé pour la version %s" % (
-            time.strftime("%Y-%m-%d %H:%M"), annonce["version"]), flush=True)
+        print("%s Code de contrôle refusé pour la version %s" % (time.strftime("%Y-%m-%d %H:%M"), version), flush=True)
         raise Erreur(403, "Le code ne correspond pas à cette version. Rien n'a été installé. "
                           "Si tu l'as bien copié, n'insiste pas et demande à Claude de vérifier le dépôt.")
-    return mettre_a_jour(corps, False, annonce["version"])
+
+
+def installer_annonce(version, code):
+    verifier_code(None, code, version)
+    corps = telecharger("versions/mon-nas-%s.zip" % version, TAILLE_MAJ)
+    if corps is None:
+        raise Erreur(502, "Le NAS n'arrive pas à joindre GitHub.")
+    verifier_code(corps, code, version)
+    return mettre_a_jour(corps, False, version)
 
 
 def mettre_a_jour(corps, est_json, attendue=None):
@@ -1872,6 +1886,7 @@ class Requete(BaseHTTPRequestHandler):
         self.entetes(200, type_, len(corps), [
             ("Cache-Control", "no-cache"),
             ("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; "
+                                        "connect-src 'self' " + DEPOT + "; "
                                         "object-src 'none'; base-uri 'none'; form-action 'self'")])
         self.wfile.write(corps)
 
@@ -2084,16 +2099,20 @@ class Requete(BaseHTTPRequestHandler):
             raise Erreur(413, "Ce fichier n'est pas une mise à jour de Mon NAS.")
         corps = self.rfile.read(longueur)
         self.close_connection = False
+        version = self.headers.get("X-Version")
+        if version is not None:  # paquet téléchargé par le navigateur quand le NAS ne joint pas GitHub
+            verifier_code(corps, self.headers.get("X-Code", ""), version)
+            return self.json(mettre_a_jour(corps, False, version))
         self.json(mettre_a_jour(corps, "json" in self.headers.get("Content-Type", "")))
 
     def chercher_maj(self, q):
         if time.time() - nouveautes.dernier > 10 and not nouveautes.chercher():
-            raise Erreur(502, "GitHub ne répond pas ou l'annonce est illisible. Réessaie plus tard.")
+            raise Erreur(502, "Le NAS n'arrive pas à joindre GitHub.")
         self.json({"maj": nouveautes.annonce})
 
     def installer_maj(self, q):
         self.controler_maj()
-        self.json(installer_annonce(q["code"]))
+        self.json(installer_annonce(str(q["version"]), q["code"]))
 
     def revenir_maj(self, q):
         self.controler_maj()
