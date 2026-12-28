@@ -142,7 +142,7 @@ function cadre(vue, contenu) {
     el("header", {class: "barre"},
       el("a", {class: "marque", href: "#/", "aria-label": "Mon NAS, accueil"}, el("img", {src: "/icone.png", alt: ""}), el("span", {}, "Mon NAS")),
       el("nav", {class: "onglets", "aria-label": "Navigation"},
-        onglet("accueil", "#/", "grille", "Tableau de bord"), onglet("fichiers", "#/fichiers", "dossiers", "Fichiers"), onglet("corbeille", "#/corbeille", "corbeille", "Corbeille")),
+        onglet("accueil", "#/", "grille", "Tableau de bord"), onglet("fichiers", "#/fichiers", "dossiers", "Fichiers"), onglet("galeries", "#/galeries", "image", "Galeries"), onglet("corbeille", "#/corbeille", "corbeille", "Corbeille")),
       el("div", {class: "a-droite"}, centre.bouton(), boutonIcone("sortie", "Se déconnecter", essayer(async () => { await api("deconnexion", {}); centre.oublier(); pousser.couper(false).catch(() => {}); pageConnexion(); }), "rond"))),
     el("main", {class: vue}, contenu));
   if (vue !== "accueil") centre.relever();
@@ -153,7 +153,7 @@ function cadre(vue, contenu) {
 const pousser = (() => {
   const possible = () => isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
   const iphone = /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  const GENRES = [["alertes", "Problèmes", "disque débranché ou plein, coupure de courant, batterie"], ["securite", "Sécurité", "connexions, essais ratés, fichiers partagés téléchargés"], ["nouveautes", "Nouveautés", "disque à ajouter, mise à jour"]];
+  const GENRES = [["alertes", "Problèmes", "disque débranché ou plein, coupure de courant, batterie"], ["securite", "Sécurité", "connexions, essais ratés, fichiers partagés téléchargés"], ["nouveautes", "Nouveautés", "sélection d'un client, disque à ajouter, mise à jour"]];
   const abonnement = async () => { const e = await navigator.serviceWorker.getRegistration("/"); return e ? e.pushManager.getSubscription() : null; };
   const envoyerA = (a, genres) => api("push/abonner", {abonnement: a.toJSON(), genres});
 
@@ -228,7 +228,7 @@ async function copier(texte, bouton) {
 }
 const echeance = t => new Date(t * 1000).toLocaleString("fr-FR", {weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit"});
 
-function partager(fichier) {
+function partager(fichier, apresActivation) {
   const corps = el("div"), erreur = el("p", {class: "erreur", role: "alert"});
   const d = dialogue(fichier ? "Partager un fichier" : "Liens de partage", corps, "large");
   const fermer = (t = "Fermer") => el("button", {type: "button", class: "bt", onclick: () => d.close()}, t);
@@ -238,14 +238,14 @@ function partager(fichier) {
     try { await f(); } catch (e) { erreur.replaceChildren(e.message, e.lien ? el("a", {href: e.lien, target: "_blank", rel: "noopener noreferrer", class: "lien"}, " Ouvrir la page d'autorisation") : ""); }
     b.disabled = false;
   };
-  const suite = r => fichier ? choisir() : lister(r);
+  const suite = r => { if (apresActivation) { d.close(); apresActivation(); } else if (fichier) choisir(); else lister(r); };
 
   function presenter() {
     const mdp = el("input", {class: "champ", type: "password", autocomplete: "current-password", required: true});
     const go = el("button", {class: "bt plein"}, "Activer les liens");
     corps.replaceChildren(el("form", {onsubmit(e) { e.preventDefault(); lancer(go, async () => suite(await api("partages/activer", {actif: true, motdepasse: mdp.value}))); }},
       el("h2", {}, "Activer les liens de partage"),
-      el("p", {}, "Un lien permet à quelqu'un d'extérieur de télécharger un fichier précis, sans compte ni Tailscale."),
+      el("p", {}, "Un lien permet à quelqu'un d'extérieur de voir une galerie ou de télécharger un fichier précis, sans compte ni Tailscale."),
       el("ul", {class: "notes"}, ["C'est la seule fonction qui rend une partie du NAS visible depuis Internet. Le tableau de bord et tes autres fichiers restent privés.",
         "Chaque lien a son propre mot de passe et une date de fin.", "L'accès s'ouvre avec le premier lien et se referme tout seul après le dernier."].map(t => el("li", {}, t))),
       el("label", {}, "Mot de passe du NAS", mdp), erreur, el("div", {class: "actions"}, fermer("Annuler"), go)));
@@ -271,7 +271,8 @@ function partager(fichier) {
       r.liens.length ? el("ul", {class: "lignes-disques"}, r.liens.map(l => { const c = el("button", {type: "button", class: "bt cadre", onclick: () => copier(l.url, c)}, "Copier"), s = el("button", {type: "button", class: "bt", onclick: () => lancer(s, async () => lister(await api("partages/supprimer", {id: l.id})))}, "Supprimer");
         return el("li", {}, el("div", {class: "texte"}, el("b", {}, l.nom), el("p", {class: "sous num"}, l.disponible ? `Jusqu'au ${echeance(l.fin)}. ${l.recus ? `Téléchargé ${l.recus} fois` : "Pas encore téléchargé"}.` : "Ne fonctionne plus : le fichier a changé ou n'est plus là.")), el("div", {class: "boutons"}, l.disponible && c, s)); }))
         : el("p", {class: "vide"}, "Aucun lien actif. Rien n'est visible depuis Internet."), erreur,
-      el("div", {class: "actions"}, (() => { const b = el("button", {type: "button", class: "bt gauche danger", onclick: () => lancer(b, async () => { await api("partages/activer", {actif: false}); presenter(); })}, "Tout supprimer et désactiver"); return b; })(), fermer()));
+      el("div", {class: "actions"}, (() => { const b = el("button", {type: "button", class: "bt gauche danger", onclick: () => lancer(b, async () => { await api("partages/activer", {actif: false}); presenter(); })}, "Tout supprimer et désactiver"); return b; })(), fermer()),
+      r.liens.length > 0 || el("p", {class: "sous"}, "Désactiver supprime aussi tes galeries clients et les sélections reçues."));
   }
   api("partages").then(r => { if (!r.actif) presenter(); else suite(r); }).catch(e => { erreur.textContent = e.message; corps.replaceChildren(erreur, el("div", {class: "actions"}, fermer())); });
 }
@@ -1046,6 +1047,7 @@ async function fichiers(chemin) {
     const d = dialogue(e.nom, [el("h2", {}, e.nom), el("div", {class: "menu"},
       e.genre !== "dossier" && el("a", {class: "bt", href: urlFichier(e.chemin, true), download: e.nom, onclick: () => d.close()}, icone("telecharger"), "Télécharger"),
       e.genre !== "dossier" && el("button", {class: "bt", onclick: fermer(() => partager(e))}, icone("lien"), "Partager avec un lien"),
+      e.genre === "dossier" && el("button", {class: "bt", onclick: fermer(() => creerGalerie(e.chemin))}, icone("image"), "Créer une galerie client"),
       el("button", {class: "bt", onclick: fermer(() => formulaire("Renommer", [{nom: "nom", libelle: "Nouveau nom", valeur: e.nom, dossier: e.genre === "dossier"}], "Renommer", async nom => { await api("renommer", {chemin: e.chemin, nom}); charger(); }))}, icone("crayon"), "Renommer"),
       el("button", {class: "bt danger", onclick: fermer(() => jeter(e))}, icone("corbeille"), "Mettre à la corbeille"))]);
   }
@@ -1086,6 +1088,148 @@ async function fichiers(chemin) {
   charger();
 }
 
+// ---------- galeries clients
+
+const ligneCopie = (nom, v) => { const b = el("button", {type: "button", class: "bt cadre", onclick: () => copier(v, b)}, "Copier"); return el("div", {class: "a-copier"}, el("div", {}, el("p", {class: "sous"}, nom), el("p", {class: "valeur-copie"}, v)), b); };
+const choixListe = (nom, titre, options, actuel) => el("fieldset", {}, el("legend", {}, titre), el("div", {class: "durees"}, options.map(([v, t]) => el("label", {class: "duree"}, el("input", {type: "radio", name: nom, value: v, checked: v === actuel}), el("span", {}, t)))));
+const interrupteur = (nom, titre, actuel) => el("label", {class: "coche"}, el("input", {type: "checkbox", name: nom, checked: actuel}), el("span", {}, titre));
+const TELECHARGER = [["non", "Aucun"], ["web", "Format web"], ["original", "Originaux"]];
+
+function etatGalerie(g) {
+  if (g.pause) return "En pause, trop de mots de passe faux";
+  if (g.fin * 1000 < Date.now()) return "Expirée";
+  if (!g.present) return "Disque non branché";
+  if (g.prets < g.photos) return `Préparation ${g.prets} sur ${g.photos}`;
+  return `En ligne jusqu'au ${jour(g.fin)}`;
+}
+const vignetteGalerie = g => el("span", {class: "apercu"}, g.vignette && g.present ? el("img", {alt: "", src: urlMini(g.vignette, true), loading: "lazy"}) : icone("image"));
+
+function identifiants(g, titre) {
+  const d = dialogue(titre, [el("h2", {}, titre), el("p", {class: "doux"}, `Valable jusqu'au ${echeance(g.fin)}.`), ligneCopie("Lien", g.url), ligneCopie("Mot de passe", g.motdepasse),
+    el("p", {class: "aide"}, "Note le mot de passe maintenant, il ne sera plus affiché. Envoie-le par un autre moyen que le lien, par exemple par SMS."),
+    el("p", {class: "doux aide"}, "Le NAS prépare les aperçus. Attends la fin avant d'envoyer le lien, surtout pour une grande série."),
+    el("div", {class: "actions"}, navigator.share && el("button", {type: "button", class: "bt gauche", onclick: () => navigator.share({title: g.nom, text: g.nom, url: g.url}).catch(() => {})}, "Envoyer le lien"),
+      el("button", {type: "button", class: "bt plein", onclick: () => d.close()}, "Terminé"))], "large");
+  d.addEventListener("close", () => { if (location.hash === "#/galeries/" + g.id) galerie(g.id); else location.hash = "#/galeries/" + g.id; });
+}
+
+function reglagesGalerie(g, titreFenetre, bouton, action, plus) {
+  const erreur = el("p", {class: "erreur", role: "alert"}), go = el("button", {class: "bt plein"}, bouton);
+  const champ = (nom, titre, valeur, exemple, props = {}) => el("label", {}, titre, el("input", {class: "champ", name: nom, value: valeur || "", placeholder: exemple, autocomplete: "off", ...props}));
+  const d = dialogue(titreFenetre, el("form", {async onsubmit(e) {
+    e.preventDefault();
+    const f = new FormData(e.target), q = {titre: f.get("titre"), sous_titre: f.get("sous_titre"), marque: f.get("marque"), theme: f.get("theme"), telecharger: f.get("telecharger"), favoris: f.has("favoris")};
+    if (f.get("jours")) q.jours = Number(f.get("jours"));
+    go.disabled = true; erreur.replaceChildren();
+    try { const r = await action(q); d.close(); if (plus) plus(r); }
+    catch (x) { erreur.replaceChildren(x.message, x.lien ? el("a", {href: x.lien, target: "_blank", rel: "noopener noreferrer", class: "lien"}, " Ouvrir la page d'autorisation") : ""); go.disabled = false; }
+  }}, el("h2", {}, titreFenetre), g.dossier && el("p", {class: "doux"}, g.dossier),
+    champ("titre", "Titre", g.nom, "Mariage de Léa et Tom", {required: true, maxlength: 90}), champ("sous_titre", "Date ou lieu (facultatif)", g.sous_titre, "12 juin 2027, Colmar", {maxlength: 120}),
+    champ("marque", "Ton nom ou ta marque (facultatif)", g.marque, "Studio Horizon", {maxlength: 60}),
+    choixListe("theme", "Ambiance", [["clair", "Claire"], ["nuit", "Sombre"]], g.theme || "clair"),
+    choixListe("telecharger", "Téléchargement autorisé", TELECHARGER, g.telecharger || "web"),
+    el("p", {class: "sous"}, "Le format web fait 2048 pixels, sans position GPS. Les originaux gardent toutes leurs métadonnées, y compris le lieu. Les vidéos sont toujours fournies telles quelles."),
+    interrupteur("favoris", "Le client peut choisir ses favoris et t'envoyer sa sélection", g.favoris !== false),
+    choixListe("jours", g.id ? "Prolonger à partir d'aujourd'hui" : "En ligne pendant", [...(g.id ? [["", "Ne pas changer"]] : []), [7, "7 jours"], [30, "30 jours"], [90, "90 jours"]], g.id ? "" : 30),
+    erreur, el("div", {class: "actions"}, el("button", {type: "button", class: "bt", onclick: () => d.close()}, "Annuler"), go)), "large");
+}
+const creerGalerie = essayer(async chemin => {
+  const e = await api("galeries");
+  if (!e.actif) return partager(null, () => creerGalerie(chemin));
+  reglagesGalerie({nom: chemin.split("/").pop(), dossier: chemin, marque: e.marque}, "Nouvelle galerie", "Créer la galerie", q => api("galeries/creer", {...q, chemin}), r => identifiants(r, "La galerie est créée"));
+});
+
+// Choix du dossier depuis l'écran Galeries
+function choisirDossier() {
+  const liste = el("div", {class: "menu defile-dossiers"}), titre = el("p", {class: "doux"}), go = el("button", {type: "button", class: "bt plein", disabled: true, onclick() { d.close(); creerGalerie(ici); }}, "Choisir ce dossier");
+  let ici = "";
+  const d = dialogue("Choisir un dossier", [el("h2", {}, "Quel dossier montrer ?"), titre, liste, el("div", {class: "actions"}, el("button", {type: "button", class: "bt", onclick: () => d.close()}, "Annuler"), go)], "large");
+  async function aller(chemin) {
+    try {
+      const r = await api("fichiers?chemin=" + encodeURIComponent(chemin)), l = trier(r.elements.filter(e => e.genre === "dossier")), n = r.elements.filter(e => ["image", "video"].includes(e.genre)).length;
+      ici = chemin;
+      titre.textContent = chemin ? `${chemin}, ${pluriel(n, "photo ou vidéo", "photos et vidéos")}` : "Ouvre le dossier de tes photos. Ses sous-dossiers deviendront des chapitres.";
+      go.disabled = !chemin || !!r.stockages || (!n && !l.length);
+      liste.replaceChildren(...[chemin && el("button", {type: "button", class: "bt", onclick: () => aller(chemin.split("/").slice(0, -1).join("/"))}, icone("retour"), "Dossier précédent"),
+        ...l.map(e => el("button", {type: "button", class: "bt", disabled: e.disque && !e.present, onclick: () => aller(e.chemin)}, icone(e.disque ? "disque" : "dossier"), el("span", {class: "coupe"}, e.nom)))].filter(Boolean));
+      if (!chemin && l.length === 1 && l[0].disque) aller(l[0].chemin);
+    } catch (x) { titre.textContent = x.message; }
+  }
+  aller("");
+}
+
+function suivreGaleries(moi, charger) {
+  const t = setInterval(() => { if (moi !== generation) clearInterval(t); else if (!document.hidden && !document.querySelector("dialog")) charger(); }, 5000);
+}
+
+async function galeries() {
+  arreterSuivi();
+  const moi = generation, liste = el("ul", {class: "grille galeries"}), vide = el("div", {class: "vide", hidden: true});
+  cadre("galeries", [el("div", {class: "outils"}, el("div", {class: "fil"}, el("b", {}, "Galeries")), bouton("plus", "Nouvelle galerie", choisirDossier, "plein")), liste, vide]);
+  const charger = async () => {
+    try {
+      const {galeries: l} = await api("galeries");
+      if (moi !== generation) return;
+      vide.hidden = l.length > 0;
+      vide.replaceChildren(el("p", {}, "Montre un dossier de photos à un client avec un lien et un mot de passe. Il les voit en grand, choisit ses favoris et les télécharge si tu l'autorises."));
+      const c = JSON.stringify(l);
+      if (c === liste.dataset.cle) return;
+      liste.dataset.cle = c;
+      liste.replaceChildren(...l.map(g => el("li", {class: "element" + (g.ouverte ? "" : " fermee")}, el("a", {class: "ouvrir", href: "#/galeries/" + g.id}, vignetteGalerie(g),
+        el("span", {class: "infos"}, el("span", {class: "nom"}, g.nom), el("span", {class: "doux num"}, etatGalerie(g)), g.selections > 0 && el("span", {class: "doux num"}, pluriel(g.selections, "sélection reçue", "sélections reçues")))))));
+    } catch (e) { if (moi === generation && e.message && !liste.children.length) { vide.hidden = false; vide.replaceChildren(el("p", {}, e.message)); } }
+  };
+  await charger();
+  suivreGaleries(moi, charger);
+}
+
+async function galerie(id) {
+  arreterSuivi();
+  const moi = generation, corps = el("div");
+  cadre("galeries", [corps]);
+  let cle = "", g;
+  async function charger() {
+    try { g = await api("galeries/detail?id=" + id); }
+    catch (e) { if (moi === generation && e.message) corps.replaceChildren(el("p", {class: "vide"}, e.message)); return; }
+    if (moi !== generation) return;
+    const nouvelle = JSON.stringify({...g, prets: g.prets === g.photos});
+    if (nouvelle !== cle) { cle = nouvelle; dessiner(); }
+    else corps.querySelector("dd").textContent = etatGalerie(g);  // l'avancement seul : la page ne bouge pas
+  }
+  const agir = f => essayer(async () => { await f(); await charger(); });
+  function dessiner() {
+    const copie = el("button", {type: "button", class: "bt plein", onclick: () => copier(g.url, copie)}, "Copier le lien");
+    corps.replaceChildren(
+      el("div", {class: "outils"}, el("nav", {class: "fil", "aria-label": "Emplacement"}, el("a", {href: "#/galeries"}, "Galeries"), "/", el("b", {}, g.nom)),
+        bouton("crayon", "Modifier", () => reglagesGalerie(g, "Modifier la galerie", "Enregistrer", q => api("galeries/modifier", {...q, id}), charger), "cadre"),
+        g.ouverte && el("a", {class: "bt cadre", href: g.url, target: "_blank", rel: "noopener noreferrer", "aria-label": "Voir comme le client"}, icone("fleche"), el("span", {}, "Voir comme le client")),
+        g.ouverte && copie),
+      el("div", {class: "fiche-galerie"}, vignetteGalerie(g), el("div", {},
+        el("dl", {}, [["État", etatGalerie(g)], ["Contenu", pluriel(g.photos, "photo ou vidéo", "photos et vidéos")], ["Dossier", g.dossier], ["Ouvertures", String(g.visites)], ["Téléchargements", g.telecharger === "non" ? "Non autorisés" : `${g.recus}, ${g.telecharger === "web" ? "format web" : "originaux"}`]].map(([a, b]) => [el("dt", {}, a), el("dd", {class: "num"}, b)])),
+        el("div", {class: "boutons-galerie"},
+          el("button", {type: "button", class: "bt cadre", onclick: agir(async () => { const r = await api("galeries/actualiser", {id}); message(r.photos === r.avant ? "La liste des photos est à jour." : `${pluriel(r.photos, "photo", "photos")} dans la galerie, ${r.avant} avant.`); })}, "Actualiser les photos"),
+          el("button", {type: "button", class: "bt cadre", onclick: () => confirmer("Changer le mot de passe ?", "L'ancien ne fonctionnera plus et les personnes déjà entrées devront saisir le nouveau.", "Changer", async () => identifiants(await api("galeries/motdepasse", {id}), "Nouveau mot de passe"))}, "Nouveau mot de passe"),
+          el("button", {type: "button", class: "bt cadre danger", onclick: () => confirmer("Supprimer la galerie ?", "Le lien et les sélections reçues disparaissent. Tes photos restent sur le NAS.", "Supprimer", async () => { await api("galeries/supprimer", {id}); location.hash = "#/galeries"; })}, "Supprimer")))),
+      el("p", {class: "sous aide"}, "La liste est figée : une photo ajoutée au dossier reste privée tant que tu n'as pas touché « Actualiser les photos »."),
+      g.favoris && el("section", {class: "bloc-galerie"}, el("h2", {}, "Sélections reçues"), g.choix.length ? g.choix.map(selection) : el("p", {class: "doux"}, "Aucune pour l'instant. Tu peux être prévenu en activant « Nouveautés » dans les notifications.")),
+      el("section", {class: "bloc-galerie"}, el("h2", {}, "Photo de couverture"), el("p", {class: "doux"}, "Touche une photo pour la mettre en couverture."),
+        el("div", {class: "planche"}, g.images.filter(x => !x.film).slice(0, 300).map(x => el("button", {type: "button", "aria-label": `Mettre ${x.nom} en couverture`, "aria-pressed": String(x.i === g.couverture), onclick: agir(() => api("galeries/modifier", {id, couverture: x.i}))}, apercu({...x, genre: "image"}))))));
+  }
+  function selection(s) {
+    const images = s.photos.map(i => g.images.find(x => x.i === i)), sans = images.map(x => x.nom.replace(/\.[^.]+$/, ""));
+    const b = el("button", {type: "button", class: "bt cadre", onclick: () => copier(sans.join(", "), b)}, "Copier les noms");
+    return el("article", {class: "selection"}, el("div", {class: "entete-selection"}, el("div", {}, el("h3", {}, s.nom), el("p", {class: "sous num"}, `${pluriel(images.length, "photo", "photos")}, le ${jour(s.date)}`)), b,
+      boutonIcone("croix", `Supprimer la sélection de ${s.nom}`, () => confirmer("Supprimer cette sélection ?", `Celle de ${s.nom} ne sera plus visible ici.`, "Supprimer", async () => { await api("galeries/selection/supprimer", {id, nom: s.nom}); await charger(); }))),
+      s.mot && el("p", {class: "mot"}, s.mot), el("div", {class: "planche petite"}, images.map(x => el("span", {title: x.nom}, x.film ? el("span", {class: "apercu"}, icone("video")) : apercu({...x, genre: "image"})))));
+  }
+  await charger();
+  suivreGaleries(moi, charger);
+}
+function confirmer(titre, texte, libelle, action) {
+  const erreur = el("p", {class: "erreur", role: "alert"}), go = el("button", {type: "button", class: "bt plein", async onclick() { go.disabled = true; try { await action(); d.close(); } catch (e) { erreur.textContent = e.message; go.disabled = false; } }}, libelle);
+  const d = dialogue(titre, [el("h2", {}, titre), el("p", {}, texte), erreur, el("div", {class: "actions"}, el("button", {type: "button", class: "bt", onclick: () => d.close()}, "Annuler"), go)]);
+}
+
 // ---------- corbeille
 
 async function corbeille() {
@@ -1120,6 +1264,8 @@ function router() {
   if (m) ouvrirMaj(m);
   else if (h.startsWith("#/fichiers")) fichiers(h.slice(11).split("/").map(decodeURIComponent).join("/"));
   else if (h === "#/corbeille") corbeille();
+  else if (h === "#/galeries") galeries();
+  else if (/^#\/galeries\/[0-9a-f]{12}$/.test(h)) galerie(h.slice(11));
   else accueil();
 }
 // lien de mise à jour : #/maj/2.6/XXXX-XXXX-XXXX-XXXX-XXXX

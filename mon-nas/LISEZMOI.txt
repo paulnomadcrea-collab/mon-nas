@@ -18,6 +18,7 @@ Ajoute le même disque. Le tableau de bord indique si ce partage est actif.
   - Un NAS à un seul disque n'est pas une sauvegarde : garde une deuxième copie.
 
 Mettre à jour :  ouvre le lien donné par Claude, puis saisis ton mot de passe
+Montrer des photos à un client :  onglet « Galeries », puis « Nouvelle galerie »
 Changer de disque ou mot de passe :  bash installer.sh --reconfigurer
 N'accepter que le HTTPS (Tailscale) :  bash installer.sh --securiser
 Ajouter, éjecter ou retirer un disque :  bouton « Gérer les disques » du tableau de bord

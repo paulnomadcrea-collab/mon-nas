@@ -315,3 +315,34 @@ dialog label.duree{margin:0;position:relative;cursor:pointer}
 .coupures li:first-child{border-top:0}
 ol.notes{max-height:none}
 button.aller{cursor:pointer}
+.galeries{grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
+.galeries .apercu{aspect-ratio:3/2}
+.galeries .infos{padding-right:10px}
+.fermee .apercu img{filter:grayscale(1);opacity:.55}
+.vide p{max-width:46ch;margin:0 auto}
+.fiche-galerie{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:28px;align-items:center}
+.fiche-galerie>.apercu{aspect-ratio:3/2;border-radius:28px;background:var(--carte)}
+.fiche-galerie dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 22px;margin:0}
+.fiche-galerie dt{color:var(--doux)}
+.fiche-galerie dd{margin:0;overflow-wrap:anywhere}
+.boutons-galerie{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}
+.bloc-galerie{margin-top:40px}
+.bloc-galerie h2{font-size:1.35rem;font-weight:400;margin-bottom:8px}
+.planche{display:grid;grid-template-columns:repeat(auto-fill,minmax(116px,1fr));gap:8px;margin-top:14px}
+.planche .apercu{border-radius:14px;background:var(--carte)}
+.planche button[aria-pressed=true]{outline:3px solid var(--encre);outline-offset:2px;border-radius:14px}
+.planche.petite{grid-template-columns:repeat(auto-fill,minmax(84px,1fr))}
+.selection{background:var(--carte);border-radius:26px;padding:18px 20px;margin-top:12px}
+.selection .bt.cadre{background:var(--page)}
+.selection .planche .apercu{background:var(--page)}
+.entete-selection{display:flex;align-items:center;gap:6px}
+.entete-selection>div{margin-right:auto;min-width:0;overflow-wrap:anywhere}
+.mot{margin-top:10px;white-space:pre-line;overflow-wrap:anywhere}
+.coche{display:flex!important;gap:12px;align-items:center;min-height:44px}
+.coche input{width:20px;height:20px;accent-color:var(--encre);flex:none}
+.defile-dossiers{max-height:44vh;overflow:auto;margin-top:12px}
+.coupe{overflow:hidden;text-overflow:ellipsis}
+.large fieldset+.sous{margin-top:8px;white-space:normal}
+dialog.large{max-height:calc(100dvh - 32px);overflow:auto}
+@media(max-width:760px){.fiche-galerie{grid-template-columns:minmax(0,1fr);gap:20px}.galeries.grille:not(.liste){grid-template-columns:minmax(0,1fr)}.onglet{padding:0 13px}.boutons-galerie .bt{flex:1 1 auto}}
+.durees{grid-template-columns:repeat(auto-fit,minmax(104px,1fr))}

@@ -1,6 +1,8 @@
 {
- "version": "2.7",
+ "version": "2.8",
  "notes": [
-  "Sur mobile, les points à vérifier n'apparaissent plus que dans les notifications"
+  "Galeries clients : un lien et un mot de passe pour montrer un dossier de photos, avec couverture, chapitres et plein écran",
+  "Le client choisit ses favoris et t'envoie sa sélection, avec les noms des photos à copier",
+  "Téléchargement au choix : aucun, format web sans position GPS, ou originaux"
  ]
 }

@@ -23,6 +23,7 @@ import secrets
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.7"
+VERSION = "2.8"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -1561,6 +1562,7 @@ PORT_FUNNEL = 8443
 DUREES = (1, 3, 7, 30)
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 ACCES_PARTAGE = 12 * 3600
+ACCES_GALERIE = 7 * 86400
 
 
 def tailscale(*args, delai=20):
@@ -1599,7 +1601,7 @@ class Partages:
         ecrire_json("partages.json", self.liens)
 
     def valable(self, l):
-        return self.actif and l["fin"] > time.time()
+        return self.actif and l["fin"] > time.time() and not l.get("pause")
 
     def trouver(self, jeton):
         cherche = empreinte(jeton)
@@ -1631,12 +1633,16 @@ class Partages:
         e = os.lstat(chemin)
         if not stat_fichier(e):
             raise Erreur(400, "Seul un fichier peut être partagé, pas un dossier.")
-        mdp = "-".join("".join(secrets.choice(ALPHABET) for _ in range(4)) for _ in range(3))
-        sel = secrets.token_hex(16)
+        mdp, sel, hache = nouveau_mdp()
         lien = {"id": secrets.token_hex(6), "jeton": secrets.token_urlsafe(24), "disque": disque, "reste": os.path.relpath(chemin, base),
                 "nom": os.path.basename(chemin), "taille": e.st_size, "modifie": e.st_mtime_ns,
                 "cree": int(time.time()), "fin": int(time.time()) + jours * 86400,
-                "sel": sel, "hache": hacher(mdp, sel), "recus": 0}
+                "sel": sel, "hache": hache, "recus": 0}
+        self.ajouter(lien)
+        print("%s Lien de partage créé pour %s" % (time.strftime("%Y-%m-%d %H:%M"), lien["nom"]), flush=True)
+        return dict(self.fiche(lien), motdepasse=mdp)
+
+    def ajouter(self, lien):
         with self.verrou:
             if len([l for l in self.liens if self.valable(l)]) >= 50:
                 raise Erreur(409, "Il y a déjà 50 liens actifs. Supprime ceux qui ne servent plus.")
@@ -1647,13 +1653,12 @@ class Partages:
         except Erreur:
             self.supprimer(lien["id"])
             raise
-        print("%s Lien de partage créé pour %s" % (time.strftime("%Y-%m-%d %H:%M"), lien["nom"]), flush=True)
-        return dict(self.fiche(lien), motdepasse=mdp)
 
     def supprimer(self, ident):
         with self.verrou:
             self.liens = [l for l in self.liens if l["id"] != ident]
             self.garder()
+        galeries.oublier(ident)
         self.acces = {k: v for k, v in self.acces.items() if v[0] != ident}
         try:
             self.accorder()
@@ -1666,7 +1671,7 @@ class Partages:
                 "url": "https://%s:%d/p/%s" % (self.nom, PORT_FUNNEL, l["jeton"])}
 
     def etat(self):
-        return {"actif": self.actif, "liens": [self.fiche(l) for l in reversed(self.liens) if self.valable(l)]}
+        return {"actif": self.actif, "liens": [self.fiche(l) for l in reversed(self.liens) if self.valable(l) and l.get("type") != "galerie"]}
 
     # --- mot de passe du lien
 
@@ -1680,13 +1685,20 @@ class Partages:
         """Jeton d'accès de douze heures si le mot de passe est bon."""
         propre = re.sub(r"[^A-Z0-9]", "", mdp.upper()[:40])
         propre = "-".join(propre[i:i + 4] for i in range(0, len(propre), 4))
+        galerie = l.get("type") == "galerie"
         if not hmac.compare_digest(hacher(propre, l["sel"]), l["hache"]):
             with self.verrou:
                 self.echecs.setdefault(l["id"], []).append(time.time())
                 l["rates"] = l.get("rates", 0) + 1
                 rates = l["rates"]
                 self.garder()
-            if rates >= 20:
+            if rates >= 20 and galerie:
+                with self.verrou:
+                    l["pause"] = True
+                    self.garder()
+                veille.annoncer("securite", "Galerie mise en pause", "Trop de mots de passe faux pour « %s ». Donne-lui un nouveau "
+                                "mot de passe pour la rouvrir." % l["nom"], "lien:" + l["id"], True)
+            elif rates >= 20:
                 self.supprimer(l["id"])
                 veille.annoncer("securite", "Lien de partage supprimé", "Trop de mots de passe faux pour « %s ». Le lien a "
                                 "été supprimé par sécurité." % l["nom"], "lien:" + l["id"], True)
@@ -1694,7 +1706,13 @@ class Partages:
         acces = secrets.token_urlsafe(24)
         with self.verrou:
             self.acces = {k: v for k, v in self.acces.items() if v[1] > time.time()}
-            self.acces[empreinte(acces)] = (l["id"], time.time() + ACCES_PARTAGE)
+            self.acces[empreinte(acces)] = (l["id"], time.time() + (ACCES_GALERIE if galerie else ACCES_PARTAGE))
+            if galerie:
+                l["rates"], l["visites"] = 0, l.get("visites", 0) + 1
+                self.garder()
+        if galerie and l["visites"] == 1:
+            veille.annoncer("securite", "Galerie ouverte", "« %s » vient d'être ouverte pour la première fois." % l["nom"],
+                            "vue:" + l["id"])
         return acces
 
     def admis(self, l, acces):
@@ -1789,6 +1807,8 @@ class Partages:
             self.actif = actif
             ecrire_json("partage-actif.json", actif)
             if not actif:
+                for l in self.liens:
+                    galeries.oublier(l["id"])
                 self.liens, self.acces = [], {}
                 self.garder()
         self.accorder()
@@ -1797,7 +1817,8 @@ class Partages:
         time.sleep(5)
         while True:
             with self.verrou:
-                restants = [l for l in self.liens if l["fin"] > time.time()]
+                # une galerie expirée reste dans le tableau de bord, avec les sélections reçues, jusqu'à sa suppression
+                restants = [l for l in self.liens if l["fin"] > time.time() or l.get("type") == "galerie"]
                 if len(restants) != len(self.liens):
                     self.liens = restants
                     self.garder()
@@ -1810,6 +1831,424 @@ class Partages:
 
 def stat_fichier(e):
     return stat.S_ISREG(e.st_mode)
+
+
+def nouveau_mdp():
+    mdp = "-".join("".join(secrets.choice(ALPHABET) for _ in range(4)) for _ in range(3))
+    sel = secrets.token_hex(16)
+    return mdp, sel, hacher(mdp, sel)
+
+
+# ---------------------------------------------------------------- galeries clients
+#
+# Une galerie montre les photos d'un dossier à quelqu'un d'extérieur. La liste est figée à la création : un fichier
+# ajouté plus tard dans le dossier ne devient visible qu'après une actualisation demandée depuis le tableau de bord.
+
+IMAGES_GALERIE = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".tif", ".tiff"}
+VIDEOS_GALERIE = {".mp4", ".mov", ".m4v"}
+DUREES_GALERIE = (7, 30, 90)
+PETIT, GRAND = 800, 2048
+MAX_GALERIE = 3000
+VUES = os.path.join(CACHE, "galeries")
+
+
+def cle_tri(chemin):
+    return [[(0, int(m), "") if m.isdigit() else (1, 0, normaliser(m)) for m in re.split(r"(\d+)", x) if m]
+            for x in chemin.split("/")]
+
+
+def nettoyer_jpeg(d):
+    """Retire d'un JPEG la position GPS et les autres métadonnées. Garde les couleurs et l'orientation.
+
+    Renvoie (jpeg, largeur, hauteur), dimensions telles qu'affichées."""
+    if d[:2] != b"\xff\xd8":
+        raise ValueError("JPEG attendu")
+    i, morceaux, sens, l, h = 2, [], 1, 0, 0
+    while i + 4 <= len(d):
+        if d[i] != 0xFF:
+            raise ValueError("JPEG illisible")
+        m = d[i + 1]
+        if m == 0xFF:
+            i += 1
+            continue
+        n = struct.unpack(">H", d[i + 2:i + 4])[0]
+        bloc = d[i:i + 2 + n]
+        if m == 0xDA:
+            break
+        if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+            h, l = struct.unpack(">HH", bloc[5:9])
+        if m == 0xE1 and bloc[4:10] == b"Exif\0\0":
+            t = bloc[10:]
+            o = "<" if t[:2] == b"II" else ">"
+            try:
+                ifd = struct.unpack(o + "I", t[4:8])[0]
+                for k in range(struct.unpack(o + "H", t[ifd:ifd + 2])[0]):
+                    e = t[ifd + 2 + 12 * k:ifd + 14 + 12 * k]
+                    if struct.unpack(o + "H", e[:2])[0] == 0x0112:
+                        sens = struct.unpack(o + "H", e[8:10])[0]
+            except struct.error:
+                pass
+        if not (0xE1 <= m <= 0xEF and m not in (0xE2, 0xEE)) and m != 0xFE:  # garde le profil ICC et le bloc Adobe
+            morceaux.append(bloc)
+        i += 2 + n
+    if not l or not h:
+        raise ValueError("JPEG sans dimensions")
+    exif = b""
+    if 2 <= sens <= 8:
+        t = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01" + struct.pack(">HH", sens, 0) + b"\0\0\0\0"
+        exif = b"\xff\xe1" + struct.pack(">H", len(t) + 2) + t
+    if sens >= 5:
+        l, h = h, l
+    return b"\xff\xd8" + exif + b"".join(morceaux) + d[i:], l, h
+
+
+class Galeries:
+    """Le contenu de chaque galerie. Le lien, son mot de passe et sa date de fin restent gérés par Partages."""
+
+    def __init__(self):
+        self.verrou = threading.RLock()
+        self.contenus = {}
+        self.en_cours = set()
+        self.zips = threading.BoundedSemaphore(3)
+
+    # --- contenu
+
+    def contenu(self, ident):
+        with self.verrou:
+            if ident not in self.contenus:
+                self.contenus[ident] = lire_json("galerie-%s.json" % ident, {"suivant": 0, "photos": [], "selections": []})
+            return self.contenus[ident]
+
+    def garder(self, ident):
+        with self.verrou:
+            if ident in self.contenus:
+                ecrire_json("galerie-%s.json" % ident, self.contenus[ident])
+
+    def oublier(self, ident):
+        with self.verrou:
+            self.contenus.pop(ident, None)
+            if re.match(r"^[0-9a-f]{12}$", ident):
+                try:
+                    os.remove(os.path.join(DONNEES, "galerie-%s.json" % ident))
+                except OSError:
+                    pass
+                shutil.rmtree(os.path.join(VUES, ident), ignore_errors=True)
+
+    def parcourir(self, base, racine):
+        """[(chemin relatif, taille, date)] des photos et vidéos. Ni lien symbolique, ni fichier caché, ni RAW."""
+        trouves, pile = [], [("", 0)]
+        while pile:
+            sous, niveau = pile.pop()
+            try:
+                with os.scandir(os.path.join(racine, sous)) as it:
+                    for e in it:
+                        rel = os.path.join(sous, e.name)
+                        if e.name.startswith(".") or e.is_symlink():
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            if niveau < 3:
+                                pile.append((rel, niveau + 1))
+                        elif os.path.splitext(e.name)[1].lower() in IMAGES_GALERIE | VIDEOS_GALERIE:
+                            s = e.stat(follow_symlinks=False)
+                            if stat_fichier(s) and s.st_size:
+                                trouves.append((rel, s.st_size, s.st_mtime_ns))
+            except PermissionError as x:
+                raise refus(x)
+            except FileNotFoundError:
+                raise Erreur(404, "Ce dossier n'existe plus.")
+            if len(trouves) > MAX_GALERIE:
+                raise Erreur(400, "Ce dossier contient plus de %d photos. Fais plusieurs galeries." % MAX_GALERIE)
+        if not trouves:
+            raise Erreur(400, "Ce dossier ne contient ni photo ni vidéo à montrer. Les RAW ne sont pas pris en compte.")
+        return sorted(trouves, key=lambda t: ("/" in t[0], cle_tri(t[0])))
+
+    def racine(self, l):
+        base = base_presente(l["disque"], dict(stockages())[l["disque"]])
+        chemin = resoudre_dans(base, l["reste"])
+        if not os.path.isdir(chemin):
+            raise Erreur(404, "Le dossier de cette galerie n'existe plus.")
+        return base, chemin
+
+    def remplir(self, l):
+        """Fige la liste actuelle du dossier. Une photo inchangée garde son numéro, donc les favoris restent justes."""
+        trouves = self.parcourir(*self.racine(l))
+        with self.verrou:
+            c = self.contenu(l["id"])
+            anciennes = {(p["r"], p["t"], p["m"]): p for p in c["photos"]}
+            photos = []
+            for t in trouves:
+                p = anciennes.get(t)
+                if not p:
+                    p = {"i": c["suivant"], "r": t[0], "t": t[1], "m": t[2]}
+                    c["suivant"] += 1
+                photos.append(p)
+            c["photos"] = photos
+            self.garder(l["id"])
+        self.preparer(l)
+
+    def fichier(self, l, p):
+        """Chemin réel, seulement si c'est toujours exactement la photo choisie."""
+        try:
+            base, racine = self.racine(l)
+            chemin = os.path.join(resoudre_dans(base, os.path.join(l["reste"], os.path.dirname(p["r"]))),
+                                  nom_valide(os.path.basename(p["r"])))
+            e = os.lstat(chemin)
+        except (Erreur, OSError, KeyError):
+            return None
+        return chemin if stat_fichier(e) and (e.st_size, e.st_mtime_ns) == (p["t"], p["m"]) else None
+
+    # --- aperçus
+
+    def vue(self, l, p, taille):
+        """Aperçu JPEG sans métadonnées, fabriqué une fois puis gardé. Le petit est tiré du grand, bien plus vite."""
+        dossier = os.path.join(VUES, l["id"])
+        sortie = os.path.join(dossier, "%d-%d.jpg" % (p["i"], taille))
+        if os.path.exists(sortie):
+            return sortie
+        source = self.fichier(l, p)
+        if not source:
+            raise Erreur(404, "Cette photo n'est plus là.")
+        film = genre(source) == "video"
+        if taille == PETIT and not film:
+            source = self.vue(l, p, GRAND)
+        os.makedirs(dossier, mode=0o700, exist_ok=True)
+        if shutil.disk_usage(dossier).free < 3 * 1000 ** 3:
+            raise Erreur(507, "Il ne reste plus assez de place sur le Mac pour les aperçus.")
+        with atelier:
+            if os.path.exists(sortie):
+                return sortie
+            with tempfile.TemporaryDirectory(dir=dossier) as tmp:
+                if film:
+                    commande("qlmanage", "-t", "-s", str(taille), "-o", tmp, source, delai=60)
+                    images = [n for n in os.listdir(tmp) if n.endswith(".png")]
+                    if not images:
+                        raise Erreur(404, "Aperçu impossible.")
+                    source = os.path.join(tmp, images[0])
+                produit = os.path.join(tmp, "v.jpg")
+                commande("sips", "-s", "format", "jpeg", "-s", "formatOptions", "72" if taille == PETIT else "82",
+                         *([] if film else ["-Z", str(taille)]), source, "--out", produit, delai=90)
+                try:
+                    with open(produit, "rb") as f:
+                        propre, p["l"], p["h"] = nettoyer_jpeg(f.read())
+                except (OSError, ValueError, struct.error, IndexError):
+                    raise Erreur(404, "Aperçu impossible.")
+                with open(produit, "wb") as f:
+                    f.write(propre)
+                os.replace(produit, sortie)
+        return sortie
+
+    def preparer(self, l):
+        with self.verrou:
+            if l["id"] in self.en_cours:
+                return
+            self.en_cours.add(l["id"])
+        threading.Thread(target=self.fabriquer, args=(l,), daemon=True).start()
+
+    def fabriquer(self, l):
+        try:
+            faites = 0
+            while l in partages.liens:
+                p = next((p for p in list(self.contenu(l["id"])["photos"]) if "pret" not in p), None)
+                if not p:
+                    break
+                try:
+                    self.vue(l, p, PETIT)
+                    p["pret"] = True
+                except Erreur as e:
+                    if e.code in (503, 507):  # disque débranché ou Mac plein : on reprendra
+                        break
+                    p["pret"] = False
+                except Exception as e:
+                    print("Galerie, aperçu impossible :", type(e).__name__, flush=True)
+                    p["pret"] = False
+                faites += 1
+                if faites % 20 == 0:
+                    self.garder(l["id"])
+            self.garder(l["id"])
+        finally:
+            with self.verrou:
+                self.en_cours.discard(l["id"])
+            if l not in partages.liens:
+                self.oublier(l["id"])
+
+    # --- tableau de bord
+
+    def reglages(self, q, l):
+        titre = " ".join(str(q.get("titre", l.get("nom", ""))).split())[:90]
+        if not titre:
+            raise Erreur(400, "Donne un titre à la galerie.")
+        theme, telecharger = q.get("theme", l.get("theme", "clair")), q.get("telecharger", l.get("telecharger", "web"))
+        if theme not in ("clair", "nuit") or telecharger not in ("non", "web", "original"):
+            raise Erreur(400, "Réglage inconnu.")
+        couverture = q.get("couverture", l.get("couverture"))
+        if couverture is not None and not isinstance(couverture, int):
+            raise Erreur(400, "Couverture inconnue.")
+        return {"nom": titre, "sous_titre": " ".join(str(q.get("sous_titre", l.get("sous_titre", ""))).split())[:120],
+                "marque": " ".join(str(q.get("marque", l.get("marque", ""))).split())[:60],
+                "theme": theme, "telecharger": telecharger, "favoris": bool(q.get("favoris", l.get("favoris", True))),
+                "couverture": couverture}
+
+    def creer(self, q):
+        if not partages.actif:
+            raise Erreur(409, "Active d'abord les liens de partage.")
+        if q.get("jours") not in DUREES_GALERIE:
+            raise Erreur(400, "Durée inconnue.")
+        prefixe, base, chemin = resoudre_element(q["chemin"])
+        if os.path.islink(chemin) or not os.path.isdir(chemin):
+            raise Erreur(400, "Choisis un dossier.")
+        disque = next(n for n, d in stockages() if os.path.realpath(d) == base)
+        mdp, sel, hache = nouveau_mdp()
+        l = dict(self.reglages(q, {}), type="galerie", id=secrets.token_hex(6), jeton=secrets.token_urlsafe(24), disque=disque,
+                 reste=os.path.relpath(chemin, base), taille=0, modifie=0, cree=int(time.time()),
+                 fin=int(time.time()) + q["jours"] * 86400, sel=sel, hache=hache, recus=0, visites=0)
+        self.parcourir(base, chemin)  # refuse un dossier vide avant d'ouvrir quoi que ce soit
+        partages.ajouter(l)
+        try:
+            self.remplir(l)
+        except Exception:
+            partages.supprimer(l["id"])
+            raise
+        ecrire_json("galerie-marque.json", l["marque"])
+        print("%s Galerie créée : %s" % (time.strftime("%Y-%m-%d %H:%M"), l["nom"]), flush=True)
+        return dict(self.fiche(l), motdepasse=mdp)
+
+    def lien(self, ident):
+        for l in partages.liens:
+            if l["id"] == ident and l.get("type") == "galerie":
+                return l
+        raise Erreur(404, "Cette galerie n'existe plus.")
+
+    def modifier(self, q):
+        l = self.lien(q["id"])
+        nouveaux = self.reglages(q, l)
+        if "jours" in q:
+            if q["jours"] not in DUREES_GALERIE:
+                raise Erreur(400, "Durée inconnue.")
+            nouveaux["fin"] = int(time.time()) + q["jours"] * 86400
+        with partages.verrou:
+            l.update(nouveaux)
+            partages.garder()
+        partages.accorder()
+        ecrire_json("galerie-marque.json", l["marque"])
+        return self.fiche(l)
+
+    def changer_mdp(self, q):
+        l = self.lien(q["id"])
+        mdp, sel, hache = nouveau_mdp()
+        with partages.verrou:
+            l.update(sel=sel, hache=hache, rates=0, pause=False)
+            partages.acces = {k: v for k, v in partages.acces.items() if v[0] != l["id"]}  # tout le monde doit le ressaisir
+            partages.echecs.pop(l["id"], None)
+            partages.garder()
+        partages.accorder()
+        return dict(self.fiche(l), motdepasse=mdp)
+
+    def actualiser(self, q):
+        l = self.lien(q["id"])
+        avant = len(self.contenu(l["id"])["photos"])
+        self.remplir(l)
+        return dict(self.fiche(l), avant=avant)
+
+    def oublier_selection(self, q):
+        l = self.lien(q["id"])
+        with self.verrou:
+            c = self.contenu(l["id"])
+            c["selections"] = [s for s in c["selections"] if s["nom"] != q["nom"]]
+            self.garder(l["id"])
+        return self.detail(l["id"])
+
+    def couverture(self, l, photos):
+        images = [p for p in photos if not self.film(p)] or photos
+        choisie = [p for p in photos if p["i"] == l.get("couverture")]
+        larges = [p for p in images[:40] if p.get("l", 0) > p.get("h", 0)]  # une photo en largeur remplit mieux l'écran
+        return (choisie or larges or images or [None])[0]
+
+    def film(self, p):
+        return os.path.splitext(p["r"])[1].lower() in VIDEOS_GALERIE
+
+    def fiche(self, l):
+        c = self.contenu(l["id"])
+        photos, a = c["photos"], self.couverture(l, c["photos"])
+        prefixe = l["disque"] if len(stockages()) > 1 else ""
+        dossier = os.path.join(prefixe, l["reste"])
+        return {"id": l["id"], "nom": l["nom"], "sous_titre": l["sous_titre"], "marque": l["marque"], "theme": l["theme"],
+                "telecharger": l["telecharger"], "favoris": l["favoris"], "couverture": a and a["i"], "dossier": dossier,
+                "vignette": a and {"chemin": os.path.join(dossier, a["r"]), "modifie": a["m"] // 10 ** 9},
+                "fin": l["fin"], "pause": bool(l.get("pause")), "ouverte": partages.valable(l),
+                "present": present(dict(stockages()).get(l["disque"], "")), "photos": len(photos),
+                "prets": sum("pret" in p for p in photos), "visites": l.get("visites", 0), "recus": l["recus"],
+                "selections": len(c["selections"]), "url": "https://%s:%d/p/%s" % (partages.nom, PORT_FUNNEL, l["jeton"])}
+
+    def etat(self):
+        return {"actif": partages.actif, "marque": lire_json("galerie-marque.json", ""),
+                "galeries": [self.fiche(l) for l in reversed(partages.liens) if l.get("type") == "galerie"]}
+
+    def detail(self, ident):
+        l = self.lien(ident)
+        c, f = self.contenu(ident), self.fiche(l)
+        noms = {p["i"]: p for p in c["photos"]}
+        return dict(f, images=[{"i": p["i"], "nom": os.path.basename(p["r"]), "chemin": os.path.join(f["dossier"], p["r"]),
+                                "modifie": p["m"] // 10 ** 9, "film": self.film(p)} for p in c["photos"]],
+                    choix=[dict(s, photos=[i for i in s["photos"] if i in noms]) for s in c["selections"]])
+
+    # --- visiteur
+
+    def donnees(self, l):
+        c = self.contenu(l["id"])
+        a = self.couverture(l, c["photos"])
+        return {"titre": l["nom"], "sous_titre": l["sous_titre"], "marque": l["marque"], "theme": l["theme"],
+                "telecharger": l["telecharger"], "favoris": l["favoris"], "couverture": a and a["i"], "fin": l["fin"],
+                "photos": [{"i": p["i"], "nom": os.path.basename(p["r"]), "s": p["r"].split("/")[0] if "/" in p["r"] else "",
+                            "l": p.get("l") or 3, "h": p.get("h") or 2, "v": int(self.film(p)),
+                            "t": p["t"] if l["telecharger"] == "original" or self.film(p) else 0}
+                           for p in c["photos"] if p.get("pret") is not False]}
+
+    def photo(self, l, numero_):
+        for p in self.contenu(l["id"])["photos"]:
+            if p["i"] == numero_:
+                return p
+        return None
+
+    def recevoir(self, l, q):
+        nom, mot = " ".join(str(q.get("nom", "")).split())[:60], str(q.get("mot", "")).strip()[:600]
+        connues = {p["i"] for p in self.contenu(l["id"])["photos"]}
+        choix = q.get("photos")
+        if not nom or not isinstance(choix, list) or len(choix) > MAX_GALERIE:
+            raise Erreur(400, "Indiquez votre nom et choisissez au moins une photo.")
+        choix = sorted({i for i in choix if isinstance(i, int) and i in connues})
+        if not choix:
+            raise Erreur(400, "Choisissez au moins une photo.")
+        with self.verrou:
+            c = self.contenu(l["id"])
+            autres = [s for s in c["selections"] if s["nom"].lower() != nom.lower()]
+            if len(autres) >= 30:
+                raise Erreur(409, "Cette galerie a déjà reçu trop de sélections.")
+            c["selections"] = autres + [{"nom": nom, "mot": mot, "photos": choix, "date": int(time.time())}]
+            self.garder(l["id"])
+        veille.annoncer("nouveautes", "Sélection reçue", "%s a choisi %d photo%s dans « %s »." % (
+            nom, len(choix), "s" if len(choix) > 1 else "", l["nom"]), "choix:%s:%d" % (l["id"], time.time()))
+
+
+class Decoupe:
+    """Sortie d'un zip dont la taille n'est pas connue d'avance : une coupure se voit côté visiteur."""
+
+    def __init__(self, sortie):
+        self.sortie, self.tampon = sortie, bytearray()
+
+    def write(self, d):
+        self.tampon += d
+        if len(self.tampon) >= 1 << 17:
+            self.flush()
+        return len(d)
+
+    def flush(self):
+        if self.tampon:
+            self.sortie.write(b"%x\r\n" % len(self.tampon) + bytes(self.tampon) + b"\r\n")
+            self.tampon = bytearray()
+
+    def fin(self):
+        self.flush()
+        self.sortie.write(b"0\r\n\r\n")
 
 
 # ---------------------------------------------------------------- raccourcis
@@ -1852,6 +2291,8 @@ class Requete(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "MonNAS", ""
     timeout = 120
+    POLITIQUE = ("default-src 'self'; img-src 'self' data: blob:; connect-src 'self' " + DEPOT + "; "
+                 "object-src 'none'; base-uri 'none'; form-action 'self'")
 
     def log_message(self, *a):
         pass
@@ -1883,21 +2324,17 @@ class Requete(BaseHTTPRequestHandler):
         type_ = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8",
                  "html": "text/html; charset=utf-8", "png": "image/png", "webp": "image/webp", "woff2": "font/woff2",
                  "webmanifest": "application/manifest+json"}[nom.rsplit(".", 1)[1]]
-        self.entetes(200, type_, len(corps), [
-            ("Cache-Control", "no-cache"),
-            ("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; "
-                                        "connect-src 'self' " + DEPOT + "; "
-                                        "object-src 'none'; base-uri 'none'; form-action 'self'")])
+        self.entetes(200, type_, len(corps), [("Cache-Control", "no-cache"), ("Content-Security-Policy", self.POLITIQUE)])
         self.wfile.write(corps)
 
-    def fichier(self, chemin, telecharger=False, cache="private, no-cache", continuer=None):
+    def fichier(self, chemin, telecharger=False, cache="private, no-cache", continuer=None, nom=None):
         try:
             f = open(chemin, "rb")
         except IsADirectoryError:
             raise Erreur(400, "C'est un dossier.")
         with f:
             taille = os.fstat(f.fileno()).st_size
-            nom = os.path.basename(chemin)
+            nom = nom or os.path.basename(chemin)
             type_ = mimetypes.guess_type(nom)[0] or "application/octet-stream"
             if nom.lower().endswith((".mov", ".m4v")):
                 type_ = "video/mp4"  # sinon Chrome refuse de lire les .mov en H.264
@@ -2050,6 +2487,10 @@ class Requete(BaseHTTPRequestHandler):
         partages.activer(bool(q["actif"]))
         self.json(partages.etat())
 
+    def supprimer_galerie(self, q):
+        partages.supprimer(galeries.lien(q["id"])["id"])
+        self.json(galeries.etat())
+
     def supprimer_partage(self, q):
         partages.supprimer(q["id"])
         self.json(partages.etat())
@@ -2135,7 +2576,7 @@ class Requete(BaseHTTPRequestHandler):
         v["precedente"] = version_de(PRECEDENT)
         v["maj"] = nouveautes.annonce
         v["connexion"] = connexion.fiche()
-        v["partages"] = len([l for l in partages.liens if partages.valable(l)])
+        v["partages"] = len([l for l in partages.liens if partages.valable(l) and l.get("type") != "galerie"])
         self.json(v)
 
     def envoyer(self, q):
@@ -2250,16 +2691,18 @@ class RequetePublique(Requete):
 
     server_version = "Partage"
     timeout = 30
-    FIXES = {"/partage.css": "partage.css", "/police.woff2": "police.woff2"}
+    FIXES = {"/partage.css": "partage.css", "/police.woff2": "police.woff2", "/galerie.css": "galerie.css",
+             "/galerie.js": "galerie.js"}
+    POLITIQUE = "default-src 'none'"
 
-    def page(self, titre, corps, code=200, extra=()):
+    def page(self, titre, corps, code=200, extra=(), feuille="partage", politique=None):
         page = ("<!DOCTYPE html><html lang=fr><meta charset=utf-8><meta name=viewport content='width=device-width,"
                 "initial-scale=1'><meta name=robots content='noindex,nofollow'><title>%s</title>"
-                "<link rel=stylesheet href=/partage.css><main>%s</main></html>" % (html.escape(titre), corps)).encode()
+                "<link rel=stylesheet href=/%s.css><main>%s</main></html>" % (html.escape(titre), feuille, corps)).encode()
         self.entetes(code, "text/html; charset=utf-8", len(page), [
             ("Cache-Control", "no-store"), ("X-Robots-Tag", "noindex, nofollow"),
-            ("Content-Security-Policy", "default-src 'none'; style-src 'self'; font-src 'self'; form-action 'self'; "
-                                        "base-uri 'none'; frame-ancestors 'none'")] + list(extra))
+            ("Content-Security-Policy", politique or "default-src 'none'; style-src 'self'; font-src 'self'; form-action 'self'; "
+                                                     "base-uri 'none'; frame-ancestors 'none'")] + list(extra))
         if self.command != "HEAD":
             self.wfile.write(page)
 
@@ -2276,12 +2719,16 @@ class RequetePublique(Requete):
             chemin = urlsplit(self.path).path
             if methode == "GET" and chemin in self.FIXES:
                 return self.statique(self.FIXES[chemin])
-            m = re.match(r"^/p/([A-Za-z0-9_-]{32})(/fichier)?$", chemin)
+            m = re.match(r"^/p/([A-Za-z0-9_-]{32})(/fichier|/donnees|/selection|/zip|/[pgvt]/\d{1,6})?$", chemin)
             lien = partages.trouver(m.group(1)) if m and methode in ("GET", "POST") else None
+            if lien and lien.get("type") == "galerie":
+                return self.galerie(lien, methode, chemin[35:])
             reel = lien and partages.fichier(lien)
             if not reel:
                 return self.refuser()
             base = "/p/" + m.group(1)
+            if m.group(2) not in (None, "/fichier"):
+                return self.refuser()
             if m.group(2) and methode == "GET":
                 acces = re.search(r"(?:^|;\s*)partage=([\w-]+)", self.headers.get("Cookie", ""))
                 if not partages.admis(lien, acces.group(1) if acces else ""):
@@ -2310,6 +2757,138 @@ class RequetePublique(Requete):
         except Exception as e:
             print("Partage, requête en échec :", type(e).__name__, flush=True)
             self.close_connection = True
+
+    # --- galeries
+
+    def galerie(self, lien, methode, suite):
+        base = "/p/" + lien["jeton"]
+        acces = re.search(r"(?:^|;\s*)partage=([\w-]+)", self.headers.get("Cookie", ""))
+        if not partages.admis(lien, acces.group(1) if acces else ""):
+            if suite:
+                return self.page("Accès expiré", "<h1>Saisissez à nouveau le mot de passe</h1>", 401)
+            if methode == "GET":
+                return self.entree(lien, "", 200)
+            longueur = int(self.headers.get("Content-Length") or 0)
+            if not 0 < longueur <= 500:
+                return self.refuser()
+            if partages.bloque(lien):
+                return self.entree(lien, "Trop d'essais. Nouvel essai possible dans un quart d'heure.", 429)
+            saisi = parse_qs(self.rfile.read(longueur).decode("utf-8", "replace")).get("motdepasse", [""])[0]
+            acces = partages.entrer(lien, saisi)
+            if not acces:
+                return self.entree(lien, "Ce mot de passe n'est pas le bon.", 403)
+            # Lax : le lien reste ouvert quand on y revient depuis un mail. Un autre site ne peut toujours rien envoyer.
+            return self.rediriger(base, [("Set-Cookie", "partage=%s; HttpOnly; Secure; SameSite=Lax; Path=%s; Max-Age=%d"
+                                          % (acces, base, ACCES_GALERIE))])
+        if methode == "POST":
+            if suite != "/selection" or not lien["favoris"] or self.headers.get("X-Galerie") != "1":
+                return self.rediriger(base) if not suite else self.refuser()
+            longueur = int(self.headers.get("Content-Length") or 0)
+            if not 0 < longueur <= 40000:
+                return self.refuser()
+            try:
+                galeries.recevoir(lien, json.loads(self.rfile.read(longueur).decode("utf-8")))
+            except Erreur as e:
+                return self.json({"erreur": e.message}, e.code)
+            except (ValueError, AttributeError):
+                return self.json({"erreur": "Sélection illisible."}, 400)
+            return self.json({"ok": True})
+        if not suite:
+            return self.page(lien["nom"], "<noscript><p>Activez JavaScript pour voir cette galerie.</p></noscript>"
+                             "<script src=/galerie.js></script>", feuille="galerie", politique=(
+                                 "default-src 'none'; style-src 'self'; font-src 'self'; script-src 'self'; img-src 'self' blob:; "
+                                 "media-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"))
+        if suite == "/donnees":
+            return self.json(galeries.donnees(lien))
+        if suite == "/zip":
+            return self.zip(lien)
+        if suite[1:2] not in ("p", "g", "v", "t") or suite[2:3] != "/":
+            return self.refuser()
+        sorte, photo = suite[1], galeries.photo(lien, int(suite[3:]))
+        try:
+            if not photo:
+                raise Erreur(404, "")
+            continuer = lambda: lien in partages.liens and partages.valable(lien)
+            if sorte in "pg":
+                return self.fichier(galeries.vue(lien, photo, PETIT if sorte == "p" else GRAND), False, "private, max-age=86400")
+            if sorte == "v":
+                reel = galeries.film(photo) and galeries.fichier(lien, photo)
+                if not reel:
+                    raise Erreur(404, "")
+                return self.fichier(reel, False, "private, no-cache", continuer)
+            if lien["telecharger"] == "non":
+                raise Erreur(403, "")
+            reel, nom = self.a_telecharger(lien, photo)
+            if not re.match(r"^bytes=(?!0-)", self.headers.get("Range", "")):
+                self.recu(lien)
+            return self.fichier(reel, True, "no-store", continuer, nom)
+        except Erreur as e:
+            return self.entetes(e.code, "text/plain", 0, [("Cache-Control", "no-store")])
+
+    def a_telecharger(self, lien, photo):
+        """(chemin réel, nom proposé) : l'original, ou la version web sans métadonnées."""
+        nom = os.path.basename(photo["r"])
+        if lien["telecharger"] == "original" or galeries.film(photo):
+            reel = galeries.fichier(lien, photo)
+            if not reel:
+                raise Erreur(404, "")
+            return reel, nom
+        return galeries.vue(lien, photo, GRAND), os.path.splitext(nom)[0] + ".jpg"
+
+    def recu(self, lien):
+        with partages.verrou:
+            lien["recus"] += 1
+            partages.garder()
+
+    def zip(self, lien):
+        choix = parse_qs(urlsplit(self.path).query).get("photos", [""])[0]
+        voulues = {int(n) for n in choix.split(",") if re.match(r"^\d{1,6}$", n)}
+        photos = [p for p in galeries.contenu(lien["id"])["photos"] if p.get("pret") is not False and (not choix or p["i"] in voulues)]
+        if lien["telecharger"] == "non" or not photos:
+            return self.refuser()
+        if not galeries.zips.acquire(blocking=False):
+            return self.page("Un instant", "<h1>Trois téléchargements sont déjà en cours</h1><p>Réessayez dans quelques minutes.</p>", 503)
+        try:
+            self.recu(lien)
+            self.close_connection = True
+            self.send_response(200)
+            for cle, valeur in (("Content-Type", "application/zip"), ("Transfer-Encoding", "chunked"), ("Cache-Control", "no-store"),
+                                ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("Connection", "close"),
+                                ("Content-Disposition", "attachment; filename*=UTF-8''%s.zip" % quote(re.sub(r"[/:\\\\]", "-", lien["nom"]), safe=""))):
+                self.send_header(cle, valeur)
+            self.end_headers()
+            sortie, pris = Decoupe(self.wfile), set()
+            with zipfile.ZipFile(sortie, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+                for p in photos:
+                    if not partages.valable(lien) or lien not in partages.liens:
+                        raise ConnectionResetError  # galerie fermée entre-temps
+                    try:
+                        reel, nom = self.a_telecharger(lien, p)
+                    except Erreur:
+                        continue  # photo retirée du disque depuis
+                    nom = os.path.join(os.path.dirname(p["r"]), nom)
+                    tige, ext, n = os.path.splitext(nom)[0], os.path.splitext(nom)[1], 2
+                    while nom.lower() in pris:
+                        nom, n = "%s (%d)%s" % (tige, n, ext), n + 1
+                    pris.add(nom.lower())
+                    info = zipfile.ZipInfo(nom.encode("utf-8", "replace").decode("utf-8"),
+                                           max((1980, 1, 1, 0, 0, 0), time.localtime(p["m"] // 10 ** 9)[:6]))
+                    info.external_attr = 0o644 << 16
+                    info.file_size = os.path.getsize(reel)
+                    with open(reel, "rb") as f, z.open(info, "w") as d:
+                        shutil.copyfileobj(f, d, 1 << 17)
+            sortie.fin()
+        finally:
+            galeries.zips.release()
+
+    def entree(self, lien, erreur, code):
+        self.page(lien["nom"], "%s<h1>%s</h1>%s<form method=post><label for=m>Mot de passe</label><input id=m name=motdepasse "
+                  "autocomplete=off autocapitalize=characters spellcheck=false maxlength=40 required autofocus>%s"
+                  "<button>Voir les photos</button></form><p class=fin>Disponible jusqu'au %s</p>"
+                  % ("<p class=doux>%s</p>" % html.escape(lien["marque"]) if lien["marque"] else "", html.escape(lien["nom"]),
+                     "<p>%s</p>" % html.escape(lien["sous_titre"]) if lien["sous_titre"] else "",
+                     "<p class=erreur role=alert>%s</p>" % erreur if erreur else "",
+                     time.strftime("%d/%m/%Y", time.localtime(lien["fin"]))), code)
 
     def formulaire(self, lien, erreur, code):
         jour = time.strftime("%d/%m/%Y à %H:%M", time.localtime(lien["fin"]))
@@ -2352,6 +2931,14 @@ ROUTES = {
     ("POST", "/api/partages/activer"): Requete.activer_partages,
     ("POST", "/api/partages/creer"): lambda s, q: s.json(partages.creer(q["chemin"], q["jours"])),
     ("POST", "/api/partages/supprimer"): Requete.supprimer_partage,
+    ("GET", "/api/galeries"): lambda s, q: s.json(galeries.etat()),
+    ("GET", "/api/galeries/detail"): lambda s, q: s.json(galeries.detail(q["id"])),
+    ("POST", "/api/galeries/creer"): lambda s, q: s.json(galeries.creer(q)),
+    ("POST", "/api/galeries/modifier"): lambda s, q: s.json(galeries.modifier(q)),
+    ("POST", "/api/galeries/motdepasse"): lambda s, q: s.json(galeries.changer_mdp(q)),
+    ("POST", "/api/galeries/actualiser"): lambda s, q: s.json(galeries.actualiser(q)),
+    ("POST", "/api/galeries/selection/supprimer"): lambda s, q: s.json(galeries.oublier_selection(q)),
+    ("POST", "/api/galeries/supprimer"): Requete.supprimer_galerie,
     ("POST", "/api/push/etat"): Requete.push_etat,
     ("POST", "/api/push/abonner"): Requete.push_abonner,
     ("POST", "/api/push/retirer"): Requete.push_retirer,
@@ -2437,10 +3024,10 @@ class Serveur(ThreadingHTTPServer):
 
 
 class ServeurPublic(Serveur):
-    """Trente connexions au plus : au-delà, les suivantes sont refusées sans gêner le NAS."""
+    """Soixante connexions au plus : au-delà, les suivantes sont refusées sans gêner le NAS."""
 
     def __init__(self, *a):
-        self.places = threading.BoundedSemaphore(30)
+        self.places = threading.BoundedSemaphore(60)
         super().__init__(*a)
 
     def process_request(self, request, client_address):
@@ -2481,7 +3068,11 @@ if __name__ == "__main__":
         connexion = None
         veille = Veille(*rythme)
         connexion = Connexion(rythme[0])
+        galeries = Galeries()
         partages = Partages()
+        for l in partages.liens:
+            if l.get("type") == "galerie" and any("pret" not in p for p in galeries.contenu(l["id"])["photos"]):
+                galeries.preparer(l)
         threading.Thread(target=nettoyer_cache, daemon=True).start()
         threading.Thread(target=verifier_acces, daemon=True).start()
         try:  # bloque la mise en veille sur secteur tant que le serveur tourne
