@@ -470,7 +470,7 @@ function accueil() {
 
   function dessinerAvis() {
     const l = centre.visibles(), n = l.filter(a => a.genre === "alerte").length, cachees = centre.toutes().some(a => a.genre === "alerte") && !n;
-    if (dernier || n) titre.textContent = l.some(a => a.cle === "panne") ? "NAS injoignable" : n > 1 ? `${n} points à vérifier` : n ? "Un point à vérifier" : cachees ? "NAS en service" : "Tout fonctionne";
+    if (dernier || n) titre.textContent = l.some(a => a.cle === "panne") ? "NAS injoignable" : surMobile() ? "Mon NAS" /* les alertes passent par la cloche */ : n > 1 ? `${n} points à vérifier` : n ? "Un point à vérifier" : cachees ? "NAS en service" : "Tout fonctionne";
     const cle = JSON.stringify(l);
     if (cle === avis.dataset.cle) return;  // ne pas redessiner sous le doigt
     avis.dataset.cle = cle;

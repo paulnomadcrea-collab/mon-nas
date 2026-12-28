@@ -1,7 +1,6 @@
 {
- "version": "2.6",
+ "version": "2.7",
  "notes": [
-  "Mise à jour simplifiée : un lien, ton mot de passe, et c'est installé",
-  "Si le NAS n'arrive pas à joindre GitHub, ton appareil télécharge la version à sa place"
+  "Sur mobile, les points à vérifier n'apparaissent plus que dans les notifications"
  ]
 }
