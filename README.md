@@ -8,6 +8,11 @@ Transforme un ancien Mac en NAS : tableau de bord web, fichiers, plusieurs disqu
 
 Ce dépôt ne contient ni fichiers personnels, ni mot de passe, ni adresse de NAS.
 
+## Liens de partage
+
+Désactivés par défaut. Un second serveur, séparé du tableau de bord, remet un fichier précis à qui possède le lien et son mot
+de passe. Il n'est exposé (Tailscale Funnel, port 8443) que tant qu'un lien est valable. Le tableau de bord n'est jamais public.
+
 ## Mises à jour
 
 Le NAS lit `version.json` une fois par jour et signale une nouvelle version. Il ne l'installe que si son propriétaire saisit

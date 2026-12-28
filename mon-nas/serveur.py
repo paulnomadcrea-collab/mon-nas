@@ -10,6 +10,7 @@ import errno
 import getpass
 import hashlib
 import hmac
+import html
 import io
 import ipaddress
 import json
@@ -20,6 +21,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,7 +34,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.2"
+VERSION = "2.3"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -313,6 +315,14 @@ def verifier_acces():
     print("ACCES %s" % etat, flush=True)
 
 
+class ErreurLien(Erreur):
+    """Erreur que l'on règle en ouvrant une page."""
+
+    def __init__(self, code, message, lien):
+        super().__init__(code, message)
+        self.lien = lien
+
+
 _config = None
 
 
@@ -508,7 +518,9 @@ def ejecter_disque(nom):
         r = subprocess.run(["diskutil", "eject", volume], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
     except (OSError, subprocess.SubprocessError):
         raise Erreur(500, "L'éjection n'a pas abouti. Réessaie dans un instant.")
-    if r.returncode:
+    if not r.returncode:
+        veille.ejectes.add(nom)  # débranché volontairement : inutile de prévenir
+    else:
         raise Erreur(409, "Le disque est encore utilisé. Ferme les fichiers ouverts depuis ce disque, puis réessaie.")
     return etat_disques()
 
@@ -978,6 +990,620 @@ def revenir():
         return installer_version(copie)
 
 
+# ---------------------------------------------------------------- notifications push
+# Web Push avec la bibliothèque standard : VAPID (RFC 8292, ES256) et chiffrement du contenu (RFC 8291, 8188).
+# Le service d'Apple, Google ou Mozilla transporte le message sans pouvoir le lire.
+
+P = 2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1
+N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+     0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+
+
+def p256_doubler(a):
+    x, y, z = a
+    if not y or not z:
+        return 0, 1, 0
+    d, g = z * z % P, y * y % P
+    b = x * g % P
+    m = 3 * (x - d) * (x + d) % P
+    x2 = (m * m - 8 * b) % P
+    return x2, (m * (4 * b - x2) - 8 * g * g) % P, 2 * y * z % P
+
+
+def p256_ajouter(a, b):
+    if not a[2]:
+        return b
+    if not b[2]:
+        return a
+    z1, z2 = a[2] * a[2] % P, b[2] * b[2] % P
+    u1, u2 = a[0] * z2 % P, b[0] * z1 % P
+    s1, s2 = a[1] * z2 * b[2] % P, b[1] * z1 * a[2] % P
+    if u1 == u2:
+        return p256_doubler(a) if s1 == s2 else (0, 1, 0)
+    h, t = u2 - u1, s2 - s1
+    h2 = h * h % P
+    h3, v = h * h2 % P, u1 * h2 % P
+    x = (t * t - h3 - 2 * v) % P
+    return x, (t * (v - x) - s1 * h3) % P, h * a[2] * b[2] % P
+
+
+def p256_multiplier(k, point):
+    q, a = (0, 1, 0), (point[0], point[1], 1)
+    for bit in bin(k)[2:]:
+        q = p256_doubler(q)
+        if bit == "1":
+            q = p256_ajouter(q, a)
+    i = pow(q[2], P - 2, P)
+    return q[0] * i * i % P, q[1] * i * i * i % P
+
+
+def p256_octets(point):
+    return b"\x04" + point[0].to_bytes(32, "big") + point[1].to_bytes(32, "big")
+
+
+def p256_lire(octets):
+    """Refuse tout ce qui n'est pas un vrai point de la courbe."""
+    x, y = int.from_bytes(octets[1:33], "big"), int.from_bytes(octets[33:], "big")
+    if len(octets) != 65 or octets[0] != 4 or x >= P or y >= P or (y * y - x * x * x + 3 * x - B) % P:
+        raise ValueError("clé invalide")
+    return x, y
+
+
+def cle_aleatoire():
+    return secrets.randbelow(N - 1) + 1
+
+
+def ecdsa_signer(message, prive):
+    e = int.from_bytes(hashlib.sha256(message).digest(), "big")
+    while True:
+        k = cle_aleatoire()
+        x = p256_multiplier(k, G)[0] % N
+        y = pow(k, N - 2, N) * (e + x * prive) % N
+        if x and y:
+            return x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+
+def _boite_aes():
+    p, q, boite = 1, 1, [0] * 256
+    while True:
+        p = p ^ (p << 1) & 255 ^ (27 if p & 128 else 0)
+        for n in (1, 2, 4):
+            q ^= q << n & 255
+        if q & 128:
+            q ^= 9
+        boite[p] = q ^ (q << 1 | q >> 7) & 255 ^ (q << 2 | q >> 6) & 255 ^ (q << 3 | q >> 5) & 255 \
+            ^ (q << 4 | q >> 4) & 255 ^ 99
+        if p == 1:
+            boite[0] = 99
+            return boite
+
+
+BOITE = _boite_aes()
+
+
+def aes128_bloc(cle):
+    """Prépare une clé AES-128 et renvoie la fonction qui chiffre un bloc."""
+    mots, rcon = [list(cle[i:i + 4]) for i in range(0, 16, 4)], 1
+    for i in range(4, 44):
+        t = list(mots[-1])
+        if i % 4 == 0:
+            t = [BOITE[v] for v in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = rcon << 1 ^ (283 if rcon & 128 else 0)
+        mots.append([a ^ b for a, b in zip(mots[i - 4], t)])
+    tours = [sum(mots[i:i + 4], []) for i in range(0, 44, 4)]
+
+    def double(v):
+        return v << 1 ^ (283 if v & 128 else 0)
+
+    def chiffrer(bloc):
+        e = [a ^ b for a, b in zip(bloc, tours[0])]
+        for tour in range(1, 11):
+            e = [BOITE[e[(i + 4 * (i % 4)) % 16]] for i in range(16)]
+            if tour < 10:
+                m = []
+                for c in range(0, 16, 4):
+                    a = e[c:c + 4]
+                    tout = a[0] ^ a[1] ^ a[2] ^ a[3]
+                    m += [a[i] ^ tout ^ double(a[i] ^ a[(i + 1) % 4]) for i in range(4)]
+                e = m
+            e = [a ^ b for a, b in zip(e, tours[tour])]
+        return bytes(e)
+    return chiffrer
+
+
+def aes128_gcm(cle, nonce, clair):
+    bloc = aes128_bloc(cle)
+    h = int.from_bytes(bloc(bytes(16)), "big")
+
+    def flux(n):
+        return bloc(nonce + n.to_bytes(4, "big"))
+
+    chiffre = b"".join(bytes(a ^ b for a, b in zip(clair[i:i + 16], flux(2 + i // 16)))
+                       for i in range(0, len(clair), 16))
+    y = 0
+    for i in list(range(0, len(chiffre), 16)) + [None]:
+        b = (len(chiffre) * 8).to_bytes(16, "big") if i is None else chiffre[i:i + 16].ljust(16, b"\0")
+        x, v, z = y ^ int.from_bytes(b, "big"), h, 0
+        for n in range(127, -1, -1):
+            if x >> n & 1:
+                z ^= v
+            v = v >> 1 ^ (0xE1 << 120 if v & 1 else 0)
+        y = z
+    return chiffre + bytes(a ^ b for a, b in zip(y.to_bytes(16, "big"), flux(1)))
+
+
+def b64u(octets):
+    return base64.urlsafe_b64encode(octets).decode().rstrip("=")
+
+
+def de_b64u(texte_):
+    return base64.urlsafe_b64decode(texte_ + "=" * (-len(texte_) % 4))
+
+
+def chiffrer_push(clair, p256dh, auth, prive=None, sel=None):
+    public = p256_lire(p256dh)
+    prive, sel = prive or cle_aleatoire(), sel or os.urandom(16)
+    ephemere = p256_octets(p256_multiplier(prive, G))
+
+    def h(cle, donnees):
+        return hmac.new(cle, donnees, hashlib.sha256).digest()
+
+    partage = p256_multiplier(prive, public)[0].to_bytes(32, "big")
+    ikm = h(h(auth, partage), b"WebPush: info\0" + p256dh + ephemere + b"\1")
+    prk = h(sel, ikm)
+    cle = h(prk, b"Content-Encoding: aes128gcm\0\1")[:16]
+    nonce = h(prk, b"Content-Encoding: nonce\0\1")[:12]
+    return sel + (4096).to_bytes(4, "big") + b"\x41" + ephemere + aes128_gcm(cle, nonce, clair + b"\2")
+
+
+SERVICES_PUSH = re.compile(r"^https://([a-z0-9-]+\.)*(push\.apple\.com|fcm\.googleapis\.com|"
+                           r"push\.services\.mozilla\.com|notify\.windows\.com)/[\x21-\x7e]+$")
+GENRES = ("alertes", "securite", "nouveautes")
+
+
+class Push:
+    def __init__(self):
+        self.verrou = threading.Lock()
+        self.cle = lire_json("push-cle.json", {}).get("prive")
+        if not self.cle:
+            self.cle = "%064x" % cle_aleatoire()
+            ecrire_json("push-cle.json", {"prive": self.cle})
+        self.publique = b64u(p256_octets(p256_multiplier(int(self.cle, 16), G)))
+        self.abonnes = lire_json("push-abonnes.json", [])
+
+    def garder(self):
+        ecrire_json("push-abonnes.json", self.abonnes)
+
+    def abonner(self, abonnement, genres, session):
+        try:
+            url, cles = abonnement["endpoint"], abonnement["keys"]
+            p256dh, auth = de_b64u(cles["p256dh"]), de_b64u(cles["auth"])
+            p256_lire(p256dh)
+            if len(auth) != 16 or len(url) > 1000 or not SERVICES_PUSH.match(url):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, IndexError):
+            raise Erreur(400, "Cet appareil n'a pas fourni d'abonnement valable.")
+        genres = [g for g in GENRES if g in genres]
+        with self.verrou:
+            autres = [a for a in self.abonnes if a["url"] != url]
+            self.abonnes = (autres + [{"url": url, "p256dh": cles["p256dh"], "auth": cles["auth"],
+                                       "genres": genres, "session": session}])[-20:]
+            self.garder()
+
+    def retirer(self, test):
+        with self.verrou:
+            restants = [a for a in self.abonnes if not test(a)]
+            if len(restants) != len(self.abonnes):
+                self.abonnes = restants
+                self.garder()
+
+    def trouver(self, url):
+        return next((a for a in self.abonnes if a["url"] == url), None)
+
+    def poster(self, abonne, titre, corps, cle, urgent=False):
+        """Code HTTP du service push, 0 s'il est injoignable. Un abonnement périmé est retiré."""
+        u = urlsplit(abonne["url"])
+        jeton = ".".join(b64u(json.dumps(p, separators=(",", ":")).encode()) for p in (
+            {"typ": "JWT", "alg": "ES256"},
+            {"aud": "https://" + u.netloc, "exp": int(time.time()) + 6 * 3600,
+             "sub": "https://github.com/paulnomadcrea-collab/mon-nas"}))
+        jeton += "." + b64u(ecdsa_signer(jeton.encode(), int(self.cle, 16)))
+        clair = json.dumps({"titre": titre, "texte": corps[:400], "cle": cle}, ensure_ascii=False).encode()
+        paquet = chiffrer_push(clair, de_b64u(abonne["p256dh"]), de_b64u(abonne["auth"]))
+        with tempfile.TemporaryDirectory(prefix="mon-nas-push-") as tmp:  # dossier lisible par ce compte seulement
+            with open(os.path.join(tmp, "corps"), "wb") as f:
+                f.write(paquet)
+            with open(os.path.join(tmp, "entetes"), "w", encoding="ascii") as f:
+                f.write("Authorization: vapid t=%s, k=%s\nContent-Type: application/octet-stream\n"
+                        "Content-Encoding: aes128gcm\nTTL: 86400\nUrgency: %s\nExpect:\n"
+                        % (jeton, self.publique, "high" if urgent else "normal"))
+            sortie = commande("curl", "-q", "-sS", "--proto", "=https", "--tlsv1.2", "--globoff", "--max-time", "20",
+                              "-H", "@" + os.path.join(tmp, "entetes"), "--data-binary", "@" + os.path.join(tmp, "corps"),
+                              "-o", "/dev/null", "-w", "%{http_code}", "--url", abonne["url"], delai=25)
+        code = int(sortie) if sortie.strip().isdigit() else 0
+        if code in (404, 410):
+            self.retirer(lambda a: a["url"] == abonne["url"])
+        elif not 200 <= code < 300:
+            print("%s Notification non remise (%s, code %d)" % (time.strftime("%Y-%m-%d %H:%M"), u.netloc, code), flush=True)
+        return code
+
+
+class Veille:
+    """Surveille le NAS toutes les minutes, même quand personne ne le regarde, et prévient les abonnés."""
+
+    def __init__(self, pas=60, attente=180):
+        self.pas, self.attente = pas, attente
+        self.connus = set(lire_json("push-etat.json", []))  # problèmes déjà annoncés
+        self.douteux = {}
+        self.ejectes = set()
+        self.fins = {}
+        self.file = []
+        self.smart = (0, [])
+        self.reveil = threading.Event()
+        threading.Thread(target=self.boucle, daemon=True).start()
+
+    def annoncer(self, genre, titre, corps, cle, urgent=False, sauf=None):
+        for a in list(push.abonnes):
+            if genre in a["genres"] and a["session"] != sauf:
+                self.file.append((time.time(), a["url"], titre, corps, cle, urgent))
+        self.file = self.file[-60:]
+        self.reveil.set()
+
+    def vider(self):
+        """Envoie la file. Sans Internet, chaque message est retenté pendant 24 heures."""
+        attente, self.file = self.file, []
+        for m in attente:
+            abonne = push.trouver(m[1])
+            if not abonne or time.time() - m[0] > 86400:
+                continue
+            code = push.poster(abonne, *m[2:])
+            if code == 0 or code == 429 or code >= 500:
+                self.file.append(m)
+
+    def constater(self):
+        """{clé: (genre, titre, texte, urgent, message de fin)}"""
+        l = {}
+        for nom, dossier in stockages():
+            if present(dossier):
+                self.ejectes.discard(nom)
+                u = shutil.disk_usage(dossier)
+                # seuil de retour plus bas que le seuil d'alerte, pour ne pas prévenir en boucle
+                if (u.total - u.free) / u.total > (.90 if "plein:" + nom in self.connus else .92):
+                    l["plein:" + nom] = ("alertes", "Disque presque plein", "« %s » n'a plus que %d Go libres."
+                                         % (nom, u.free // 10 ** 9), False, None)
+            elif nom not in self.ejectes:
+                l["absent:" + nom] = ("alertes", "Disque débranché", "« %s » n'est plus accessible. Vérifie son câble et "
+                                      "son alimentation." % nom, True, "« %s » est de nouveau accessible." % nom)
+        b = lire_batterie(texte("pmset", "-g", "batt"))
+        if b and not b["secteur"]:
+            l["secteur"] = ("alertes", "Le NAS n'est plus sur secteur", "Le MacBook tourne sur sa batterie, à %d %%."
+                            % b["niveau"], True, "Le MacBook est de nouveau branché.")
+            if b["niveau"] <= 20:
+                l["batterie-faible"] = ("alertes", "Le NAS va bientôt s'éteindre", "Batterie à %d %%. Rebranche le MacBook."
+                                        % b["niveau"], True, None)
+        if time.time() - self.smart[0] > 3600:
+            self.smart = (time.time(), [os.path.basename(v) for v in volumes() if infos_volume(v).get("smart") == "Failing"])
+        for nom in self.smart[1]:
+            l["smart:" + nom] = ("alertes", "Un disque annonce une panne", "Copie les fichiers de « %s » ailleurs dès "
+                                 "maintenant." % nom, True, None)
+        for d in disques_disponibles():
+            if not d["ignore"] and not d["time_machine"]:
+                l["nouveau:" + d["nom"]] = ("nouveautes", "Nouveau disque branché", "Ouvre Mon NAS pour ajouter « %s »."
+                                            % d["nom"], False, None)
+        if nouveautes.annonce:
+            v = nouveautes.annonce["version"]
+            l["maj:" + v] = ("nouveautes", "Mise à jour disponible", "La version %s de Mon NAS est prête." % v, False, None)
+        return l
+
+    def comparer(self, l):
+        """Annonce ce qui dure depuis deux relevés, et la fin des problèmes importants."""
+        avant = set(self.connus)
+        for cle, (genre, titre, corps, urgent, fin) in l.items():
+            if cle in self.connus:
+                self.douteux.pop("fin:" + cle, None)
+                continue
+            self.douteux[cle] = self.douteux.get(cle, 0) + 1
+            if self.douteux[cle] >= 2:
+                self.connus.add(cle)
+                self.fins[cle] = fin
+                self.annoncer(genre, titre, corps, cle, urgent)
+        for cle in [c for c in self.douteux if not c.startswith("fin:") and c not in l]:
+            del self.douteux[cle]
+        for cle in [c for c in self.connus if c not in l]:
+            self.douteux["fin:" + cle] = self.douteux.get("fin:" + cle, 0) + 1
+            if self.douteux["fin:" + cle] >= 2:
+                self.connus.discard(cle)
+                del self.douteux["fin:" + cle]
+                nom = cle.partition(":")[2]
+                fin = self.fins.pop(cle, None) or ("« %s » est de nouveau accessible." % nom if cle.startswith("absent:")
+                                                   and nom in dict(stockages()) else None)
+                if fin and nom not in self.ejectes:
+                    self.annoncer("alertes", "C'est réglé", fin, cle)
+        if self.connus != avant:
+            ecrire_json("push-etat.json", sorted(self.connus))
+
+    def boucle(self):
+        time.sleep(self.attente)  # au démarrage du Mac, les disques mettent un moment à apparaître
+        while True:
+            try:
+                self.comparer(self.constater())
+            except Exception as e:  # la surveillance ne doit jamais s'arrêter
+                print("Surveillance impossible :", e, file=sys.stderr, flush=True)
+            fin = time.time() + self.pas
+            while True:
+                self.reveil.clear()
+                try:
+                    self.vider()
+                except Exception as e:
+                    print("Envoi impossible :", e, file=sys.stderr, flush=True)
+                if not self.reveil.wait(max(0, fin - time.time())):
+                    break
+
+
+# ---------------------------------------------------------------- liens de partage
+# Le tableau de bord reste privé. Les fichiers partagés passent par un second serveur, minuscule, qui ne sait
+# faire qu'une chose : remettre un fichier précis à qui possède le lien ET le mot de passe. Tailscale Funnel ne
+# l'expose sur Internet (port 8443) que tant qu'il existe au moins un lien valable.
+
+TAILSCALE = os.environ.get("MON_NAS_TAILSCALE") or "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+PORT_FUNNEL = 8443
+DUREES = (1, 3, 7, 30)
+ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+ACCES_PARTAGE = 12 * 3600
+
+
+def tailscale(*args, delai=20):
+    """(code, sortie). La commande est interrompue si elle attend une autorisation sur le site de Tailscale."""
+    try:
+        p = subprocess.Popen([TAILSCALE] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, env=dict(os.environ, TAILSCALE_BE_CLI="1"))
+    except OSError:
+        return 127, ""
+    try:
+        sortie, _ = p.communicate(timeout=delai)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        sortie, _ = p.communicate()
+        return 124, sortie.decode("utf-8", "replace")
+    return p.returncode, sortie.decode("utf-8", "replace")
+
+
+class Partages:
+    def __init__(self):
+        self.verrou = threading.RLock()
+        self.liens = lire_json("partages.json", [])
+        self.actif = lire_json("partage-actif.json", False) is True
+        self.serveur = None
+        self.nom = ""
+        self.echecs = {}
+        self.acces = {}
+        # Inconnu au démarrage : la première passe remet Tailscale en accord avec les liens.
+        # Jamais activé : on ne touche pas à la configuration de Tailscale.
+        self.ouvert = None if os.path.exists(os.path.join(DONNEES, "partage-actif.json")) else False
+        threading.Thread(target=self.boucle, daemon=True).start()
+
+    # --- liens
+
+    def garder(self):
+        ecrire_json("partages.json", self.liens)
+
+    def valable(self, l):
+        return self.actif and l["fin"] > time.time()
+
+    def trouver(self, jeton):
+        cherche = empreinte(jeton)
+        for l in list(self.liens):
+            if hmac.compare_digest(empreinte(l["jeton"]), cherche) and self.valable(l):
+                return l
+        return None
+
+    def fichier(self, l):
+        """Chemin réel, seulement si c'est toujours exactement le fichier qui a été partagé."""
+        try:
+            # le nom du disque est gardé à part : le lien survit à l'ajout ou au retrait d'un autre disque
+            base = base_presente(l["disque"], dict(stockages())[l["disque"]])
+            chemin = os.path.join(resoudre_dans(base, os.path.dirname(l["reste"])), nom_valide(os.path.basename(l["reste"])))
+            e = os.lstat(chemin)
+        except (Erreur, OSError, KeyError):
+            return None
+        if not stat_fichier(e) or (e.st_size, e.st_mtime_ns) != (l["taille"], l["modifie"]):
+            return None
+        return chemin
+
+    def creer(self, relatif, jours):
+        if not self.actif:
+            raise Erreur(409, "Active d'abord les liens de partage.")
+        if jours not in DUREES:
+            raise Erreur(400, "Durée inconnue.")
+        _, base, chemin = resoudre_element(relatif)
+        disque = next(n for n, d in stockages() if os.path.realpath(d) == base)
+        e = os.lstat(chemin)
+        if not stat_fichier(e):
+            raise Erreur(400, "Seul un fichier peut être partagé, pas un dossier.")
+        mdp = "-".join("".join(secrets.choice(ALPHABET) for _ in range(4)) for _ in range(3))
+        sel = secrets.token_hex(16)
+        lien = {"id": secrets.token_hex(6), "jeton": secrets.token_urlsafe(24), "disque": disque, "reste": os.path.relpath(chemin, base),
+                "nom": os.path.basename(chemin), "taille": e.st_size, "modifie": e.st_mtime_ns,
+                "cree": int(time.time()), "fin": int(time.time()) + jours * 86400,
+                "sel": sel, "hache": hacher(mdp, sel), "recus": 0}
+        with self.verrou:
+            if len([l for l in self.liens if self.valable(l)]) >= 50:
+                raise Erreur(409, "Il y a déjà 50 liens actifs. Supprime ceux qui ne servent plus.")
+            self.liens.append(lien)
+            self.garder()
+        try:
+            self.accorder()
+        except Erreur:
+            self.supprimer(lien["id"])
+            raise
+        print("%s Lien de partage créé pour %s" % (time.strftime("%Y-%m-%d %H:%M"), lien["nom"]), flush=True)
+        return dict(self.fiche(lien), motdepasse=mdp)
+
+    def supprimer(self, ident):
+        with self.verrou:
+            self.liens = [l for l in self.liens if l["id"] != ident]
+            self.garder()
+        self.acces = {k: v for k, v in self.acces.items() if v[0] != ident}
+        try:
+            self.accorder()
+        except Erreur as e:  # le serveur public, lui, est déjà arrêté
+            print("Fermeture de Funnel à refaire :", e.message, flush=True)
+
+    def fiche(self, l):
+        return {"id": l["id"], "nom": l["nom"], "disque": l["disque"], "fin": l["fin"], "recus": l["recus"],
+                "disponible": self.fichier(l) is not None,
+                "url": "https://%s:%d/p/%s" % (self.nom, PORT_FUNNEL, l["jeton"])}
+
+    def etat(self):
+        return {"actif": self.actif, "liens": [self.fiche(l) for l in reversed(self.liens) if self.valable(l)]}
+
+    # --- mot de passe du lien
+
+    def bloque(self, l):
+        with self.verrou:
+            essais = [t for t in self.echecs.get(l["id"], []) if time.time() - t < 900]
+            self.echecs[l["id"]] = essais
+            return len(essais) >= 5
+
+    def entrer(self, l, mdp):
+        """Jeton d'accès de douze heures si le mot de passe est bon."""
+        propre = re.sub(r"[^A-Z0-9]", "", mdp.upper()[:40])
+        propre = "-".join(propre[i:i + 4] for i in range(0, len(propre), 4))
+        if not hmac.compare_digest(hacher(propre, l["sel"]), l["hache"]):
+            with self.verrou:
+                self.echecs.setdefault(l["id"], []).append(time.time())
+                l["rates"] = l.get("rates", 0) + 1
+                rates = l["rates"]
+                self.garder()
+            if rates >= 20:
+                self.supprimer(l["id"])
+                veille.annoncer("securite", "Lien de partage supprimé", "Trop de mots de passe faux pour « %s ». Le lien a "
+                                "été supprimé par sécurité." % l["nom"], "lien:" + l["id"], True)
+            return None
+        acces = secrets.token_urlsafe(24)
+        with self.verrou:
+            self.acces = {k: v for k, v in self.acces.items() if v[1] > time.time()}
+            self.acces[empreinte(acces)] = (l["id"], time.time() + ACCES_PARTAGE)
+        return acces
+
+    def admis(self, l, acces):
+        ident, fin = self.acces.get(empreinte(acces), (None, 0))
+        return bool(acces) and ident == l["id"] and fin > time.time()
+
+    def compter(self, l):
+        with self.verrou:
+            l["recus"] += 1
+            premier = l["recus"] == 1
+            self.garder()
+        if premier:
+            veille.annoncer("securite", "Fichier partagé téléchargé", "« %s » vient d'être téléchargé avec ton lien."
+                            % l["nom"], "recu:" + l["id"])
+
+    # --- ouverture et fermeture de la porte
+
+    def hote(self):
+        _, sortie = tailscale("status", "--json", delai=15)
+        try:
+            return json.loads(sortie[sortie.index("{"):])["Self"]["DNSName"].rstrip(".").lower()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return ""
+
+    def funnel(self):
+        """Ports ouverts sur Internet et leur destination, d'après Tailscale. None si la lecture échoue."""
+        code, sortie = tailscale("serve", "status", "--json", delai=15)
+        try:
+            v = json.loads(sortie[sortie.index("{"):])
+            ports = {}
+            for cle, ouvert in (v.get("AllowFunnel") or {}).items():
+                if ouvert:
+                    ports[int(cle.rsplit(":", 1)[1])] = [h.get("Proxy") for h in (
+                        (v.get("Web") or {}).get(cle) or {}).get("Handlers", {}).values()]
+            return ports
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None if code else {}
+
+    def accorder(self):
+        """Ouvre si un lien est valable, ferme sinon."""
+        with self.verrou:
+            voulu = any(self.valable(l) for l in self.liens)
+            if voulu and self.ouvert is not True:
+                self.ouvrir()
+            elif not voulu and self.ouvert is not False:
+                self.fermer()
+
+    def ouvrir(self):
+        self.nom = self.hote()
+        if not self.nom:
+            raise Erreur(503, "Tailscale ne répond pas sur le NAS. Vérifie qu'il est ouvert et connecté.")
+        if not self.serveur:
+            self.serveur = ServeurPublic(("127.0.0.1", 0), RequetePublique)
+            threading.Thread(target=self.serveur.serve_forever, daemon=True).start()
+        cible = "http://127.0.0.1:%d" % self.serveur.server_address[1]
+        code, sortie = tailscale("funnel", "--bg", "--https=%d" % PORT_FUNNEL, cible)
+        page = re.search(r"https://login\.tailscale\.com/[A-Za-z0-9/?=&._-]+", sortie)
+        ports = self.funnel()
+        if ports is None or [cible] != [str(c).rstrip("/") for c in ports.get(PORT_FUNNEL, [])]:
+            self.fermer()
+            if page:
+                raise ErreurLien(409, "Autorise d'abord Funnel sur le site de Tailscale, puis recommence.", page.group(0))
+            print("Funnel refusé (code %d) : %s" % (code, sortie.strip()[-300:]), flush=True)
+            raise Erreur(502, "Tailscale n'a pas pu ouvrir l'accès aux liens. Rien n'est exposé.")
+        if set(ports) != {PORT_FUNNEL}:
+            self.fermer()
+            raise Erreur(409, "Tailscale expose déjà autre chose sur Internet depuis ce Mac. Par sécurité, je n'ouvre rien. "
+                              "Ferme-le avec : tailscale funnel reset")
+        self.ouvert = True
+
+    def fermer(self):
+        if self.serveur:
+            ancien, self.serveur = self.serveur, None
+            ancien.shutdown()
+            ancien.server_close()
+        if not os.path.exists(TAILSCALE):
+            self.ouvert = False
+            return
+        ports = self.funnel()
+        if ports is not None and PORT_FUNNEL not in ports:
+            self.ouvert = False
+            return
+        tailscale("funnel", "--https=%d" % PORT_FUNNEL, "off")
+        ports = self.funnel()
+        if ports is None or PORT_FUNNEL in ports:
+            self.ouvert = None  # à retenter
+            raise Erreur(502, "Tailscale n'a pas confirmé la fermeture. Le NAS réessaie chaque minute.")
+        self.ouvert = False
+
+    def activer(self, actif):
+        with self.verrou:
+            self.actif = actif
+            ecrire_json("partage-actif.json", actif)
+            if not actif:
+                self.liens, self.acces = [], {}
+                self.garder()
+        self.accorder()
+
+    def boucle(self):
+        time.sleep(5)
+        while True:
+            with self.verrou:
+                restants = [l for l in self.liens if l["fin"] > time.time()]
+                if len(restants) != len(self.liens):
+                    self.liens = restants
+                    self.garder()
+            try:
+                self.accorder()
+            except Exception as e:
+                print("Partage :", getattr(e, "message", e), flush=True)
+            time.sleep(60)
+
+
+def stat_fichier(e):
+    return stat.S_ISREG(e.st_mode)
+
+
 # ---------------------------------------------------------------- raccourcis
 
 def raccourcis_valides(liste):
@@ -998,7 +1624,7 @@ RESEAUX = [ipaddress.ip_network(r) for r in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
     "100.64.0.0/10",  # Tailscale
     "::1/128", "fc00::/7", "fe80::/10")]
-STATIQUES = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/relief.webp": "relief.webp", "/police.woff2": "police.woff2",
+STATIQUES = {"/": "index.html", "/app.js": "app.js", "/sw.js": "sw.js", "/style.css": "style.css", "/relief.webp": "relief.webp", "/police.woff2": "police.woff2",
              "/icone.png": "icone.png", "/manifest.webmanifest": "manifest.webmanifest"}
 
 
@@ -1055,7 +1681,7 @@ class Requete(BaseHTTPRequestHandler):
                                         "object-src 'none'; base-uri 'none'; form-action 'self'")])
         self.wfile.write(corps)
 
-    def fichier(self, chemin, telecharger=False, cache="private, no-cache"):
+    def fichier(self, chemin, telecharger=False, cache="private, no-cache", continuer=None):
         try:
             f = open(chemin, "rb")
         except IsADirectoryError:
@@ -1090,7 +1716,7 @@ class Requete(BaseHTTPRequestHandler):
             f.seek(debut)
             while reste > 0:
                 bloc = f.read(min(1 << 20, reste))
-                if not bloc:
+                if not bloc or (continuer and not continuer()):
                     self.close_connection = True
                     break
                 self.wfile.write(bloc)
@@ -1164,7 +1790,7 @@ class Requete(BaseHTTPRequestHandler):
                 self.close_connection = False
             route(self, q)
         except Erreur as e:
-            self.json({"erreur": e.message}, e.code)
+            self.json(dict({"erreur": e.message}, **({"lien": e.lien} if isinstance(e, ErreurLien) else {})), e.code)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             self.close_connection = True
         except KeyError:
@@ -1193,6 +1819,9 @@ class Requete(BaseHTTPRequestHandler):
         c = config()
         if not hmac.compare_digest(hacher(mdp, c["sel"]), c["hache"]):
             sessions.echec(ip)
+            if sessions.bloque(ip):
+                veille.annoncer("securite", "Mots de passe refusés", "Six essais ratés depuis %s. Cet appareil est bloqué "
+                                "cinq minutes." % ip, "blocage:" + ip, True)
             print("%s Mot de passe refusé pour %s" % (time.strftime("%Y-%m-%d %H:%M"), ip), flush=True)
             raise Erreur(403, "Mot de passe incorrect.")
         return ip
@@ -1200,7 +1829,43 @@ class Requete(BaseHTTPRequestHandler):
     def connexion(self):
         ip = self.verifier_mdp(str(self.corps().get("motdepasse", "")))
         self.close_connection = False
-        self.json({"ok": True}, extra=[self.cookie(sessions.ouvrir(ip), DUREE_SESSION)])
+        jeton = sessions.ouvrir(ip)
+        veille.annoncer("securite", "Nouvelle connexion au NAS", "Un appareil vient de se connecter (%s). Si ce n'est pas "
+                        "toi, change le mot de passe du NAS." % ip, "connexion:" + ip, True)
+        self.json({"ok": True}, extra=[self.cookie(jeton, DUREE_SESSION)])
+
+    def activer_partages(self, q):
+        """Ouvrir une porte vers Internet demande le mot de passe, la refermer non."""
+        if q["actif"]:
+            self.verifier_mdp(str(q.get("motdepasse", "")))
+        partages.activer(bool(q["actif"]))
+        self.json(partages.etat())
+
+    def supprimer_partage(self, q):
+        partages.supprimer(q["id"])
+        self.json(partages.etat())
+
+    def push_abonner(self, q):
+        push.abonner(q["abonnement"], q.get("genres") or [], empreinte(self.jeton()))
+        self.json({"ok": True})
+
+    def push_etat(self, q):
+        a = push.trouver(q.get("url"))
+        self.json({"cle": push.publique, "genres": a["genres"] if a else None})
+
+    def push_retirer(self, q):
+        push.retirer(lambda a: a["url"] == q["url"])
+        self.json({"ok": True})
+
+    def push_tester(self, q):
+        a = push.trouver(q["url"])
+        if not a:
+            raise Erreur(404, "Cet appareil n'est plus abonné. Désactive puis réactive les notifications.")
+        code = push.poster(a, "Mon NAS", "Les notifications fonctionnent sur cet appareil.", "essai", True)
+        if not 200 <= code < 300:
+            raise Erreur(502, "Le service de notifications est injoignable depuis le NAS." if not code else
+                         "Le service de notifications a refusé l'envoi (code %d)." % code)
+        self.json({"ok": True})
 
     def autoriser_maj(self, q):
         """Remplacer le programme demande le mot de passe, même avec une session ouverte."""
@@ -1237,6 +1902,8 @@ class Requete(BaseHTTPRequestHandler):
         self.json(revenir())
 
     def deconnexion(self, q):
+        moi = empreinte(self.jeton())
+        push.retirer(lambda a: a["session"] == moi)
         sessions.fermer(self.jeton())
         self.json({"ok": True}, extra=[self.cookie("", 0)])
 
@@ -1250,6 +1917,7 @@ class Requete(BaseHTTPRequestHandler):
         v["version"] = VERSION
         v["precedente"] = version_de(PRECEDENT)
         v["maj"] = nouveautes.annonce
+        v["partages"] = len([l for l in partages.liens if partages.valable(l)])
         self.json(v)
 
     def envoyer(self, q):
@@ -1345,6 +2013,97 @@ class Requete(BaseHTTPRequestHandler):
         self.json(propre)
 
 
+class RequetePublique(Requete):
+    """Seule partie visible depuis Internet. Aucune route du tableau de bord n'existe ici."""
+
+    server_version = "Partage"
+    timeout = 30
+    FIXES = {"/partage.css": "partage.css", "/police.woff2": "police.woff2"}
+
+    def page(self, titre, corps, code=200, extra=()):
+        page = ("<!DOCTYPE html><html lang=fr><meta charset=utf-8><meta name=viewport content='width=device-width,"
+                "initial-scale=1'><meta name=robots content='noindex,nofollow'><title>%s</title>"
+                "<link rel=stylesheet href=/partage.css><main>%s</main></html>" % (html.escape(titre), corps)).encode()
+        self.entetes(code, "text/html; charset=utf-8", len(page), [
+            ("Cache-Control", "no-store"), ("X-Robots-Tag", "noindex, nofollow"),
+            ("Content-Security-Policy", "default-src 'none'; style-src 'self'; font-src 'self'; form-action 'self'; "
+                                        "base-uri 'none'; frame-ancestors 'none'")] + list(extra))
+        if self.command != "HEAD":
+            self.wfile.write(page)
+
+    def refuser(self):
+        self.page("Lien indisponible", "<h1>Ce lien n'est plus disponible</h1><p>Il a expiré, a été supprimé, ou le "
+                  "fichier a changé. Un nouveau lien peut être demandé à la personne qui l'a envoyé.</p>", 404)
+
+    def traiter(self, methode):
+        self.close_connection = methode != "GET"
+        try:
+            if self.client_address[0] != "127.0.0.1" or not hote_autorise(self.headers.get("Host", "")):
+                self.close_connection = True
+                return self.refuser()
+            chemin = urlsplit(self.path).path
+            if methode == "GET" and chemin in self.FIXES:
+                return self.statique(self.FIXES[chemin])
+            m = re.match(r"^/p/([A-Za-z0-9_-]{32})(/fichier)?$", chemin)
+            lien = partages.trouver(m.group(1)) if m and methode in ("GET", "POST") else None
+            reel = lien and partages.fichier(lien)
+            if not reel:
+                return self.refuser()
+            base = "/p/" + m.group(1)
+            if m.group(2) and methode == "GET":
+                acces = re.search(r"(?:^|;\s*)partage=([\w-]+)", self.headers.get("Cookie", ""))
+                if not partages.admis(lien, acces.group(1) if acces else ""):
+                    return self.rediriger(base)
+                if not re.match(r"^bytes=(?!0-)", self.headers.get("Range", "")):
+                    partages.compter(lien)
+                return self.fichier(reel, True, "no-store", lambda: lien in partages.liens and partages.valable(lien))
+            if m.group(2):
+                return self.refuser()
+            erreur = ""
+            if methode == "POST":
+                longueur = int(self.headers.get("Content-Length") or 0)
+                if not 0 < longueur <= 500:
+                    return self.refuser()
+                if partages.bloque(lien):
+                    return self.formulaire(lien, "Trop d'essais. Nouvel essai possible dans un quart d'heure.", 429)
+                saisi = parse_qs(self.rfile.read(longueur).decode("utf-8", "replace")).get("motdepasse", [""])[0]
+                acces = partages.entrer(lien, saisi)
+                if acces:
+                    return self.rediriger(base + "/fichier", [("Set-Cookie", "partage=%s; HttpOnly; Secure; SameSite=Strict; "
+                                                               "Path=%s; Max-Age=%d" % (acces, base, ACCES_PARTAGE))])
+                erreur = "Ce mot de passe n'est pas le bon."
+            return self.formulaire(lien, erreur, 403 if erreur else 200)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            self.close_connection = True
+        except Exception as e:
+            print("Partage, requête en échec :", type(e).__name__, flush=True)
+            self.close_connection = True
+
+    def formulaire(self, lien, erreur, code):
+        jour = time.strftime("%d/%m/%Y à %H:%M", time.localtime(lien["fin"]))
+        self.page(lien["nom"], "<p class=doux>Fichier partagé</p><h1>%s</h1><p>%s. Disponible jusqu'au %s.</p>"
+                  "<form method=post><label for=m>Mot de passe</label><input id=m name=motdepasse autocomplete=off "
+                  "autocapitalize=characters spellcheck=false maxlength=40 required autofocus>%s"
+                  "<button>Télécharger</button></form>"
+                  % (html.escape(lien["nom"]), taille_lisible(lien["taille"]), jour,
+                     "<p class=erreur role=alert>%s</p>" % erreur if erreur else ""), code)
+
+    def rediriger(self, vers, extra=()):
+        self.entetes(303, "text/plain", 0, [("Location", vers), ("Cache-Control", "no-store")] + list(extra))
+
+    def do_DELETE(self):
+        self.traiter("DELETE")
+
+    do_HEAD = do_PATCH = do_OPTIONS = do_DELETE
+
+
+def taille_lisible(o):
+    for u in ("o", "Ko", "Mo", "Go"):
+        if o < 1000 or u == "Go":
+            return ("%.1f %s" % (o, u)).replace(".0 ", " ").replace(".", ",")
+        o /= 1000
+
+
 ROUTES = {
     ("POST", "/api/deconnexion"): Requete.deconnexion,
     ("GET", "/api/etat"): Requete.etat,
@@ -1356,6 +2115,14 @@ ROUTES = {
     ("POST", "/api/dossier"): Requete.creer_dossier,
     ("POST", "/api/renommer"): Requete.renommer,
     ("GET", "/api/place"): lambda s, q: s.json({"libre": place(situer(q.get("dossier", ""))[1])}),
+    ("GET", "/api/partages"): lambda s, q: s.json(partages.etat()),
+    ("POST", "/api/partages/activer"): Requete.activer_partages,
+    ("POST", "/api/partages/creer"): lambda s, q: s.json(partages.creer(q["chemin"], q["jours"])),
+    ("POST", "/api/partages/supprimer"): Requete.supprimer_partage,
+    ("POST", "/api/push/etat"): Requete.push_etat,
+    ("POST", "/api/push/abonner"): Requete.push_abonner,
+    ("POST", "/api/push/retirer"): Requete.push_retirer,
+    ("POST", "/api/push/tester"): Requete.push_tester,
     ("POST", "/api/maj/autoriser"): Requete.autoriser_maj,
     ("PUT", "/api/maj"): Requete.recevoir_maj,
     ("POST", "/api/maj/chercher"): Requete.chercher_maj,
@@ -1423,6 +2190,7 @@ def configurer():
     ecrire_json("config.json", dict(ancienne, racine=os.path.realpath(choix), racine_nom=None, racine_uuid=None, sel=sel, hache=hacher(mdp, sel),
                                     port=ancienne.get("port") or port_libre()))
     ecrire_json("sessions.json", {})
+    ecrire_json("push-abonnes.json", [])  # nouveau mot de passe : chaque appareil devra se réabonner
     print("Configuration enregistrée.")
 
 
@@ -1433,6 +2201,26 @@ class Serveur(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):
             super().handle_error(request, client_address)
+
+
+class ServeurPublic(Serveur):
+    """Trente connexions au plus : au-delà, les suivantes sont refusées sans gêner le NAS."""
+
+    def __init__(self, *a):
+        self.places = threading.BoundedSemaphore(30)
+        super().__init__(*a)
+
+    def process_request(self, request, client_address):
+        if not self.places.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.places.release()
 
 
 if __name__ == "__main__":
@@ -1455,7 +2243,9 @@ if __name__ == "__main__":
     else:
         if not config().get("racine"):
             sys.exit("Lance d'abord : python3 serveur.py --configurer")
-        sessions, mesures, nouveautes = Sessions(), Mesures(), Nouveautes()
+        sessions, push, mesures, nouveautes = Sessions(), Push(), Mesures(), Nouveautes()
+        veille = Veille(*[float(v) for v in os.environ.get("MON_NAS_VEILLE", "60 180").split()])
+        partages = Partages()
         threading.Thread(target=nettoyer_cache, daemon=True).start()
         threading.Thread(target=verifier_acces, daemon=True).start()
         try:  # bloque la mise en veille sur secteur tant que le serveur tourne

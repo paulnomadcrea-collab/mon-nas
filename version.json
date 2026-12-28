@@ -1,8 +1,7 @@
 {
- "version": "2.2",
+ "version": "2.3",
  "notes": [
-  "Centre de notifications, avec une cloche en haut de l'écran",
-  "Sur mobile, les alertes n'encombrent plus le tableau de bord",
-  "Sur ordinateur, les alertes et messages peuvent être fermés"
+  "Notifications sur l'écran verrouillé : disque débranché, coupure de courant, connexion inhabituelle",
+  "Liens de partage protégés par un mot de passe et une date de fin, désactivés par défaut"
  ]
 }

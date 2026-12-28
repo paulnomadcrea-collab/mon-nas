@@ -25,6 +25,10 @@ arreter() {
 
 if [ "${1:-}" = "--desinstaller" ]; then
   arreter
+  TS="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+  if [ -x "$TS" ] && [ -f "$DEST/donnees/partage-actif.json" ]; then  # referme l'accès public des liens de partage
+    TAILSCALE_BE_CLI=1 "$TS" funnel --https=8443 off >/dev/null 2>&1 || true
+  fi
   rm -f "$AGENT" "$JOURNAL"
   rm -rf "$DEST" "$HOME/Library/Caches/Mon NAS"
   echo "Mon NAS est désinstallé. Les fichiers de ton disque sont intacts."

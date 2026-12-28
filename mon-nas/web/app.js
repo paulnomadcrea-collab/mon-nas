@@ -22,6 +22,7 @@ const TRACES = {
   cpu: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4", ram: "M3 8h18v8H3zM7 16v3M12 16v3M17 16v3M8 11v2M12 11v2M16 11v2",
   reseau: "M4 9a12 12 0 0 1 16 0M7 12.5a8 8 0 0 1 10 0M10 16a3.5 3.5 0 0 1 4 0M12 19v.01", batterie: "M3 8h15v8H3zM21 11v2M6 11v2M9 11v2M12 11v2",
   cloche: "M6 16v-5a6 6 0 0 1 12 0v5l2 2H4zM10 21h4",
+  lien: "M10 14a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5M14 10a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5", copier: "M9 9h11v11H9zM5 15H4V4h11v1",
   fleche: "M8 16l8-8M9 8h7v7", dossier: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   plus: "M12 5v14M5 12h14", croix: "M6 6l12 12M18 6L6 18", points: "M12 5v.01M12 12v.01M12 19v.01",
   envoi: "M12 16V5M7 10l5-5 5 5M5 19h14", grille: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
@@ -65,7 +66,7 @@ async function api(chemin, corps) {
   } catch { throw new Error("Le NAS ne répond pas."); }
   const v = await r.json().catch(() => ({}));
   if (r.status === 401 && chemin !== "connexion") { pageConnexion(); throw new Error(""); }
-  if (!r.ok) throw new Error(v.erreur || "Quelque chose n'a pas marché.");
+  if (!r.ok) throw Object.assign(new Error(v.erreur || "Quelque chose n'a pas marché."), {lien: v.lien});
   return v;
 }
 const urlFichier = (c, dl) => `/api/fichier?chemin=${encodeURIComponent(c)}${dl ? "&dl=1" : ""}`;
@@ -142,9 +143,137 @@ function cadre(vue, contenu) {
       el("a", {class: "marque", href: "#/", "aria-label": "Mon NAS, accueil"}, el("img", {src: "/icone.png", alt: ""}), el("span", {}, "Mon NAS")),
       el("nav", {class: "onglets", "aria-label": "Navigation"},
         onglet("accueil", "#/", "grille", "Tableau de bord"), onglet("fichiers", "#/fichiers", "dossiers", "Fichiers"), onglet("corbeille", "#/corbeille", "corbeille", "Corbeille")),
-      el("div", {class: "a-droite"}, centre.bouton(), boutonIcone("sortie", "Se déconnecter", essayer(async () => { await api("deconnexion", {}); centre.oublier(); pageConnexion(); }), "rond"))),
+      el("div", {class: "a-droite"}, centre.bouton(), boutonIcone("sortie", "Se déconnecter", essayer(async () => { await api("deconnexion", {}); centre.oublier(); pousser.couper(false).catch(() => {}); pageConnexion(); }), "rond"))),
     el("main", {class: vue}, contenu));
   if (vue !== "accueil") centre.relever();
+}
+
+// ---------- notifications sur l'écran verrouillé
+
+const pousser = (() => {
+  const possible = () => isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  const iphone = /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const GENRES = [["alertes", "Problèmes", "disque débranché ou plein, coupure de courant, batterie"], ["securite", "Sécurité", "connexions, essais ratés, fichiers partagés téléchargés"], ["nouveautes", "Nouveautés", "disque à ajouter, mise à jour"]];
+  const abonnement = async () => { const e = await navigator.serviceWorker.getRegistration("/"); return e ? e.pushManager.getSubscription() : null; };
+  const envoyerA = (a, genres) => api("push/abonner", {abonnement: a.toJSON(), genres});
+
+  async function activer() {
+    if (await Notification.requestPermission() !== "granted") throw new Error("Tu as refusé les notifications. Autorise-les pour Mon NAS dans les réglages de ton appareil, puis réessaie.");
+    await navigator.serviceWorker.register("/sw.js");
+    const e = await navigator.serviceWorker.ready, {cle} = await api("push/etat", {});
+    const octets = Uint8Array.from(atob(cle.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+    let a = await e.pushManager.getSubscription();
+    if (a) await a.unsubscribe();  // la clé du NAS a pu changer
+    a = await e.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: octets});
+    await envoyerA(a, GENRES.map(g => g[0]));
+    memo.ecrire("push", "oui");
+  }
+  async function couper(serveur = true) {
+    memo.ecrire("push", "");
+    if (!possible()) return;
+    const a = await abonnement();
+    if (a) { if (serveur) await api("push/retirer", {url: a.endpoint}).catch(() => {}); await a.unsubscribe(); }
+  }
+
+  function bloc() {
+    const boite = el("section", {class: "pousser"});
+    const erreur = el("p", {class: "erreur", role: "alert"});
+    const agir = f => async ev => {
+      const b = ev.currentTarget;
+      b.disabled = true;
+      erreur.textContent = "";
+      try { await f(); } catch (e) { erreur.textContent = e.message; }
+      b.disabled = false;
+    };
+    const bt = (t, f, c = "cadre") => el("button", {type: "button", class: "bt " + c, onclick: agir(f)}, t);
+    const aide = t => boite.replaceChildren(el("h3", {}, "Sur cet appareil"), el("p", {class: "passe"}, t));
+    async function dessiner() {
+      if (!isSecureContext) return aide("Pour recevoir des notifications, ouvre Mon NAS avec son adresse en https.");
+      if (!possible()) return aide(iphone ? "Pour recevoir des notifications sur l'écran verrouillé, ajoute Mon NAS à l'écran d'accueil (Partager, puis Sur l'écran d'accueil), ouvre-le depuis son icône et reviens ici. Il faut iOS 16.4 ou plus récent."
+        : "Cette fenêtre ne peut pas recevoir de notifications en arrière-plan. Active-les depuis Safari ou Chrome.");
+      let genres = null, a = null;
+      try { a = await abonnement(); if (a) genres = (await api("push/etat", {url: a.endpoint})).genres; } catch (e) { return aide(e.message || "Reconnecte-toi."); }
+      if (!genres) return boite.replaceChildren(el("h3", {}, "Sur cet appareil"), el("div", {class: "passe colonne"}, el("p", {}, "Être prévenu sur l'écran verrouillé quand un disque se débranche, que le courant est coupé ou que quelqu'un se connecte."), erreur, bt("Activer les notifications", async () => { await activer(); await dessiner(); }, "plein")));
+      const cases = GENRES.map(([id, nom, detail]) => el("label", {class: "case"}, el("input", {type: "checkbox", value: id, checked: genres.includes(id), onchange: agir(async () => {
+        await envoyerA(a, [...boite.querySelectorAll("input:checked")].map(i => i.value));
+      })}), el("span", {}, nom, el("span", {class: "sous"}, detail))));
+      boite.replaceChildren(el("h3", {}, "Sur cet appareil"), el("div", {class: "passe colonne"}, cases, erreur, el("div", {class: "rangee"},
+        bt("Envoyer un essai", async () => { await api("push/tester", {url: a.endpoint}); }), bt("Désactiver", async () => { await couper(); await dessiner(); }, ""))));
+    }
+    dessiner();
+    return boite;
+  }
+  if (possible()) {
+    navigator.serviceWorker.addEventListener("message", e => { if (e.data === "notifications" && !document.querySelector(".entree")) centre.ouvrir(); });
+    if (memo.lire("push", "")) navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  return {bloc, couper};
+})();
+
+// ---------- liens de partage
+
+async function copier(texte, bouton) {
+  try { await navigator.clipboard.writeText(texte); }
+  catch {  // sans https, seule l'ancienne méthode existe
+    const z = el("textarea", {class: "invisible"});
+    z.value = texte;
+    (document.querySelector("dialog[open]:last-of-type") || document.body).append(z);
+    z.select();
+    document.execCommand("copy");
+    z.remove();
+  }
+  const avant = bouton.textContent;
+  bouton.textContent = "Copié";
+  setTimeout(() => { bouton.textContent = avant; }, 1500);
+}
+const echeance = t => new Date(t * 1000).toLocaleString("fr-FR", {weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit"});
+
+function partager(fichier) {
+  const corps = el("div"), erreur = el("p", {class: "erreur", role: "alert"});
+  const d = dialogue(fichier ? "Partager un fichier" : "Liens de partage", corps, "large");
+  const fermer = (t = "Fermer") => el("button", {type: "button", class: "bt", onclick: () => d.close()}, t);
+  const lancer = async (b, f) => {
+    b.disabled = true;
+    erreur.replaceChildren();
+    try { await f(); } catch (e) { erreur.replaceChildren(e.message, e.lien ? el("a", {href: e.lien, target: "_blank", rel: "noopener noreferrer", class: "lien"}, " Ouvrir la page d'autorisation") : ""); }
+    b.disabled = false;
+  };
+  const suite = r => fichier ? choisir() : lister(r);
+
+  function presenter() {
+    const mdp = el("input", {class: "champ", type: "password", autocomplete: "current-password", required: true});
+    const go = el("button", {class: "bt plein"}, "Activer les liens");
+    corps.replaceChildren(el("form", {onsubmit(e) { e.preventDefault(); lancer(go, async () => suite(await api("partages/activer", {actif: true, motdepasse: mdp.value}))); }},
+      el("h2", {}, "Activer les liens de partage"),
+      el("p", {}, "Un lien permet à quelqu'un d'extérieur de télécharger un fichier précis, sans compte ni Tailscale."),
+      el("ul", {class: "notes"}, ["C'est la seule fonction qui rend une partie du NAS visible depuis Internet. Le tableau de bord et tes autres fichiers restent privés.",
+        "Chaque lien a son propre mot de passe et une date de fin.", "L'accès s'ouvre avec le premier lien et se referme tout seul après le dernier."].map(t => el("li", {}, t))),
+      el("label", {}, "Mot de passe du NAS", mdp), erreur, el("div", {class: "actions"}, fermer("Annuler"), go)));
+    mdp.focus();
+  }
+  function choisir() {
+    const go = el("button", {class: "bt plein"}, "Créer le lien");
+    const durees = [[1, "1 jour"], [3, "3 jours"], [7, "7 jours"], [30, "30 jours"]].map(([v, t]) => el("label", {class: "duree"}, el("input", {type: "radio", name: "jours", value: v, checked: v === 3}), el("span", {}, t)));
+    corps.replaceChildren(el("form", {onsubmit(e) { e.preventDefault(); const jours = Number(new FormData(e.target).get("jours")); lancer(go, async () => montrer(await api("partages/creer", {chemin: fichier.chemin, jours}))); }},
+      el("h2", {}, "Partager ce fichier"), el("p", {class: "doux"}, `${fichier.nom}, ${taille(fichier.taille)}`),
+      el("fieldset", {}, el("legend", {}, "Le lien fonctionne pendant"), el("div", {class: "durees"}, durees)), erreur, el("div", {class: "actions"}, fermer("Annuler"), go)));
+  }
+  function montrer(l) {
+    const ligne = (nom, v) => { const b = el("button", {type: "button", class: "bt cadre", onclick: () => copier(v, b)}, "Copier"); return el("div", {class: "a-copier"}, el("div", {}, el("p", {class: "sous"}, nom), el("p", {class: "valeur-copie"}, v)), b); };
+    corps.replaceChildren(el("h2", {}, "Le lien est prêt"), el("p", {class: "doux"}, `Valable jusqu'au ${echeance(l.fin)}.`), ligne("Lien", l.url), ligne("Mot de passe", l.motdepasse),
+      el("p", {class: "aide"}, "Envoie le mot de passe par un autre moyen que le lien, par exemple le lien par mail et le mot de passe par SMS. Note-le maintenant : il ne sera plus affiché."),
+      el("p", {class: "doux aide"}, "Pour le tout premier lien, compte jusqu'à dix minutes avant qu'il s'ouvre partout."),
+      el("div", {class: "actions"}, el("button", {type: "button", class: "bt gauche", onclick: async () => lister(await api("partages"))}, "Voir tous les liens"),
+        navigator.share && el("button", {type: "button", class: "bt cadre", onclick: () => navigator.share({title: l.nom, url: l.url}).catch(() => {})}, "Envoyer le lien"), el("button", {type: "button", class: "bt plein", onclick: () => d.close()}, "Terminé")));
+  }
+  function lister(r) {
+    corps.replaceChildren(el("h2", {}, "Liens de partage"),
+      r.liens.length ? el("ul", {class: "lignes-disques"}, r.liens.map(l => { const c = el("button", {type: "button", class: "bt cadre", onclick: () => copier(l.url, c)}, "Copier"), s = el("button", {type: "button", class: "bt", onclick: () => lancer(s, async () => lister(await api("partages/supprimer", {id: l.id})))}, "Supprimer");
+        return el("li", {}, el("div", {class: "texte"}, el("b", {}, l.nom), el("p", {class: "sous num"}, l.disponible ? `Jusqu'au ${echeance(l.fin)}. ${l.recus ? `Téléchargé ${l.recus} fois` : "Pas encore téléchargé"}.` : "Ne fonctionne plus : le fichier a changé ou n'est plus là.")), el("div", {class: "boutons"}, l.disponible && c, s)); }))
+        : el("p", {class: "vide"}, "Aucun lien actif. Rien n'est visible depuis Internet."), erreur,
+      el("div", {class: "actions"}, (() => { const b = el("button", {type: "button", class: "bt gauche danger", onclick: () => lancer(b, async () => { await api("partages/activer", {actif: false}); presenter(); })}, "Tout supprimer et désactiver"); return b; })(), fermer()));
+  }
+  api("partages").then(r => { if (!r.actif) presenter(); else suite(r); }).catch(e => { erreur.textContent = e.message; corps.replaceChildren(erreur, el("div", {class: "actions"}, fermer())); });
 }
 
 // ---------- notifications
@@ -244,7 +373,7 @@ const centre = (() => {
   }
   function ouvrir() {
     if (panneau) return;
-    panneau = dialogue("Notifications", [el("header", {}, el("h2", {}, "Notifications"), boutonIcone("croix", "Fermer", () => panneau.close(), "fermer")), el("div", {class: "contenu"})], "centre");
+    panneau = dialogue("Notifications", [el("header", {}, el("h2", {}, "Notifications"), boutonIcone("croix", "Fermer", () => panneau.close(), "fermer")), el("div", {class: "defile"}, el("div", {class: "contenu"}), pousser.bloc())], "centre");
     dessinee = "";
     dessiner();
     for (const a of liste()) vues.add(a.cle);
@@ -327,6 +456,8 @@ function accueil() {
     repere.replaceChildren(el("b", {}, e.nom), e.demarre ? `Allumé depuis ${duree(e.heure - e.demarre)}` : "En ligne");
     repere.hidden = false;
     version.textContent = `Mon NAS, version ${e.version}`;
+    liens.hidden = !e.partages;
+    liens.lastChild.textContent = pluriel(e.partages, "lien de partage actif", "liens de partage actifs");
     for (const g of blocs) g.maj(e);
 
     centre.maj(e);
@@ -387,13 +518,14 @@ function accueil() {
   const modifier = el("button", {type: "button", class: "bt clair", onclick() { gestion = !gestion; dessinerRaccourcis(); }}, "Modifier");
   repere.hidden = true;
   const version = el("p", {class: "num"}, "Mon NAS");
+  const liens = el("button", {type: "button", class: "raccourci creux liens-actifs", hidden: true, onclick: () => partager()}, icone("lien"), el("span", {class: "num"}));
 
   cadre("accueil", [
     el("div", {class: "scene-haute"},
       el("div", {class: "hero"}, titre, date, avis, el("div", {class: "relief"}, el("img", {src: "/relief.webp", alt: ""}), repere)),
       el("div", {class: "cartes"}, espace.noeud, cpu.noeud, ram.noeud, reseau.noeud, batterie.noeud, finder.noeud)),
     el("div", {class: "bandeau"}, el("div", {class: "dedans"},
-      el("div", {class: "section"}, el("h2", {}, "Disques et dossiers"), el("button", {type: "button", class: "bt clair", onclick: gererDisques}, "Gérer les disques")), groupes,
+      el("div", {class: "section"}, el("h2", {}, "Disques et dossiers"), el("button", {type: "button", class: "bt clair", onclick: gererDisques}, "Gérer les disques")), groupes, liens,
       el("div", {class: "section"}, el("h2", {}, "Raccourcis"), modifier), racc,
       el("footer", {class: "pied"}, version, el("button", {type: "button", class: "bt clair", onclick: () => mettreAJour(dernier || {})}, "Mettre à jour"))))]);
 
@@ -767,7 +899,8 @@ async function fichiers(chemin) {
     creer = bouton("dossiers", "Nouveau dossier", () => formulaire("Nouveau dossier", [{nom: "nom", libelle: "Nom", dossier: true}], "Créer", async nom => { await api("dossier", {dossier: chemin, nom}); charger(); }), "cadre"),
     envoi = bouton("envoi", "Envoyer", () => choix.click(), "plein"), choix), zone]);
 
-  if (!chemin) recherche.after(el("button", {type: "button", class: "bt cadre", onclick: gererDisques, "aria-label": "Gérer les disques"}, icone("disque"), el("span", {}, "Gérer les disques")));
+  if (!chemin) recherche.after(el("button", {type: "button", class: "bt cadre", onclick: () => partager(), "aria-label": "Liens de partage"}, icone("lien"), el("span", {}, "Liens de partage")),
+    el("button", {type: "button", class: "bt cadre", onclick: gererDisques, "aria-label": "Gérer les disques"}, icone("disque"), el("span", {}, "Gérer les disques")));
   vueActuelle = {chemin, recharger: () => moi === generation && charger(), peut: () => !racineCommune};
 
   let demande = 0;
@@ -809,6 +942,7 @@ async function fichiers(chemin) {
     const fermer = f => () => { d.close(); f(); };
     const d = dialogue(e.nom, [el("h2", {}, e.nom), el("div", {class: "menu"},
       e.genre !== "dossier" && el("a", {class: "bt", href: urlFichier(e.chemin, true), download: e.nom, onclick: () => d.close()}, icone("telecharger"), "Télécharger"),
+      e.genre !== "dossier" && el("button", {class: "bt", onclick: fermer(() => partager(e))}, icone("lien"), "Partager avec un lien"),
       el("button", {class: "bt", onclick: fermer(() => formulaire("Renommer", [{nom: "nom", libelle: "Nouveau nom", valeur: e.nom, dossier: e.genre === "dossier"}], "Renommer", async nom => { await api("renommer", {chemin: e.chemin, nom}); charger(); }))}, icone("crayon"), "Renommer"),
       el("button", {class: "bt danger", onclick: fermer(() => jeter(e))}, icone("corbeille"), "Mettre à la corbeille"))]);
   }
@@ -884,4 +1018,4 @@ function router() {
   else accueil();
 }
 addEventListener("hashchange", router);
-router();
+if (location.hash === "#/?notifications") { history.replaceState(null, "", "/#/"); router(); centre.ouvrir(); } else router();

@@ -260,7 +260,9 @@ dialog.centre{margin:0 0 0 auto;width:min(440px,100vw);height:100vh;height:100dv
 .centre[open]{display:grid;grid-template-rows:auto minmax(0,1fr)}
 .centre header{display:flex;align-items:center;justify-content:space-between;padding:calc(20px + env(safe-area-inset-top)) 16px 8px 26px}
 .centre header h2{margin:0}
-.centre .contenu{overflow-y:auto;overscroll-behavior:contain;padding:8px 20px calc(28px + env(safe-area-inset-bottom));display:grid;gap:26px;align-content:start}
+.defile{overflow-y:auto;overscroll-behavior:contain;padding:8px 20px calc(28px + env(safe-area-inset-bottom));display:grid;gap:26px;align-content:start}
+.centre .contenu{display:grid;gap:26px;min-width:0}
+.centre .contenu .vide{padding:28px 20px}
 .centre section{display:grid;gap:10px;min-width:0}
 .centre h3{color:var(--doux);font-size:1rem;font-weight:400;padding-left:6px}
 .entete-journal{display:flex;align-items:center;justify-content:space-between}
@@ -281,3 +283,27 @@ dialog.centre{margin:0 0 0 auto;width:min(440px,100vw);height:100vh;height:100dv
   #messages{left:12px;right:12px}
 }
 @media(max-width:359px){.marque{display:none}.onglet{padding:0 10px}}
+.passe.colonne{display:grid;gap:14px;padding:16px 18px}
+p.passe{padding:16px 18px;display:block}
+.passe .plein{justify-self:start}
+.rangee{display:flex;flex-wrap:wrap;gap:4px;margin:0 -6px -4px}
+.passe .cadre{background:var(--page)}
+.case{display:flex;gap:14px;align-items:flex-start;cursor:pointer}
+.case input{width:22px;height:22px;margin:1px 0 0;accent-color:var(--encre);flex:none}
+.case .sous{display:block}
+.erreur:empty{display:none}
+fieldset{border:0;margin:20px 0 0;padding:0;min-width:0}
+legend{padding:0;margin-bottom:8px}
+.durees{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+dialog label.duree{margin:0;position:relative;cursor:pointer}
+.duree input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:pointer}
+.duree span{display:grid;place-items:center;min-height:48px;border-radius:24px;background:var(--page)}
+.duree input:checked+span{background:var(--encre);color:#fff}
+.duree input:focus-visible+span{outline:2px solid var(--encre);outline-offset:3px}
+.a-copier{display:flex;align-items:center;gap:12px;background:var(--page);border-radius:24px;padding:12px 12px 12px 18px;margin-top:12px}
+.a-copier>div{flex:1;min-width:0}
+.valeur-copie{overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}
+.a-copier .bt{flex:none}
+.invisible{position:fixed;opacity:0;pointer-events:none}
+.liens-actifs{margin:-12px 0 30px}
+@media(max-width:560px){.durees{grid-template-columns:repeat(2,1fr)}}
