@@ -35,7 +35,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.4"
+VERSION = "2.5"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -817,6 +817,7 @@ CHEMIN_MAJ = re.compile(r"^(serveur\.py|installer\.sh|LISEZMOI\.txt|web/[A-Za-z0
 PRECEDENT = os.path.join(ICI, "precedent")
 TAILLE_MAJ = 20 * 1024 ** 2
 envois = set()
+reserves = {}  # envois en cours : disque et octets encore attendus
 jetons_maj = {}
 
 
@@ -2129,8 +2130,21 @@ class Requete(BaseHTTPRequestHandler):
         if "Content-Length" not in self.headers:
             raise Erreur(411, "Taille du fichier inconnue.")
         reste = int(self.headers["Content-Length"])
-        if reste > place(base):
-            raise Erreur(507, "Il n'y a plus assez de place sur ce disque.")
+        if reste < 0:
+            raise Erreur(400, "Taille du fichier inconnue.")
+        attente = [base, reste]
+        with verrou:  # plusieurs envois à la fois : ce qui reste à arriver compte comme déjà pris
+            if reste > place(base) - sum(n for b, n in reserves.values() if b == base):
+                raise Erreur(507, "Il n'y a plus assez de place sur ce disque.")
+            reserves[id(attente)] = attente
+        try:
+            self.recevoir(q, dossier, nom, attente)
+        finally:
+            with verrou:
+                reserves.pop(id(attente), None)
+
+    def recevoir(self, q, dossier, nom, attente):
+        reste = attente[1]
         try:
             os.makedirs(dossier, exist_ok=True)
         except FileExistsError:
@@ -2145,6 +2159,7 @@ class Requete(BaseHTTPRequestHandler):
                         raise ConnectionResetError
                     f.write(bloc)
                     reste -= len(bloc)
+                    attente[1] = reste
             os.chmod(tmp, 0o644)
             if q.get("date", "").isdigit():  # garde la date du fichier d'origine
                 os.utime(tmp, (time.time(), int(q["date"]) / 1000))

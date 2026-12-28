@@ -1,8 +1,8 @@
 {
- "version": "2.4",
+ "version": "2.5",
  "notes": [
-  "État de la connexion : Wi-Fi ou Ethernet, Internet, accès à distance, dernières coupures",
-  "Alerte quand le NAS est hors ligne, puis quand il revient",
-  "Prévient avant l'expiration de l'accès Tailscale"
+  "Envoi de trois fichiers à la fois : les lots de photos partent nettement plus vite, surtout de loin",
+  "Vitesse et temps restant affichés pendant l'envoi",
+  "La place des envois en cours est réservée : le disque ne peut plus être rempli par plusieurs envois simultanés"
  ]
 }

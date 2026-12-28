@@ -824,8 +824,8 @@ async function envoyer(liste, dossier) {
 
   if (!enCours) {  // un seul bandeau de progression, même après plusieurs dépôts
     const t = el("span", {class: "num"}), p = el("progress", {max: 1, value: 0, "aria-label": "Progression de l'envoi"});
-    const e = enCours = {file: [], total: 0, nombre: 0, fait: 0, numero: 0, reussis: 0, ignores: 0, t, p, arret: false, courant: null};
-    e.noeud = el("div", {class: "message"}, t, p, el("button", {class: "bt", onclick() { e.arret = true; if (e.courant) e.courant.arreter(); }}, "Arrêter"));
+    const e = enCours = {file: [], total: 0, nombre: 0, fait: 0, numero: 0, reussis: 0, ignores: 0, finis: 0, t, p, arret: false, actifs: new Map()};
+    e.noeud = el("div", {class: "message"}, t, p, el("button", {class: "bt", onclick() { e.arret = true; for (const envoi of e.actifs.keys()) envoi.arreter(); }}, "Arrêter"));
     document.getElementById("messages").append(e.noeud);
     setTimeout(vider);
   }
@@ -835,23 +835,39 @@ async function envoyer(liste, dossier) {
   enCours.ignores += ignores;
 }
 
+// Trois fichiers à la fois : sur une liaison lointaine, chaque fichier perd du temps à démarrer.
+const PARALLELES = 3;
+
 async function vider() {
-  const e = enCours, erreurs = [], retenir = ev => ev.preventDefault();
+  const e = enCours, erreurs = [], retenir = ev => ev.preventDefault(), releves = [];
   addEventListener("beforeunload", retenir);
-  while (e.file.length && !e.arret) {
-    const {x, dossier} = e.file.shift();
-    const montrer = n => { e.t.textContent = `Envoi ${e.numero} sur ${e.nombre}`; e.p.value = (e.fait + n) / (e.total || 1); };
-    e.numero++;
-    montrer(0);
-    try {
-      e.courant = televerser(x, dossier, montrer);
-      await e.courant.fin;
-      e.reussis++;
-    } catch (err) { if (err.message) erreurs.push(`${x.f.name} : ${err.message}`); }
-    e.fait += x.f.size;
-    const suite = e.file[0];
-    if (vueActuelle && (!suite || suite.dossier !== dossier || e.numero % 25 === 0)) vueActuelle.recharger();
+  function montrer() {
+    const partis = [...e.actifs.values()].reduce((s, a) => s + a.partis, e.fait), t = performance.now();
+    e.p.value = partis / (e.total || 1);
+    // vitesse sur les dix dernières secondes
+    if (!releves.length || t - releves[releves.length - 1].t > 400) releves.push({t, partis});
+    while (releves.length > 2 && t - releves[0].t > 10000) releves.shift();
+    const ecart = (t - releves[0].t) / 1000, vitesse = ecart > 1.5 ? (partis - releves[0].partis) / ecart : 0;
+    const reste = vitesse > 0 ? (e.total - partis) / vitesse : 0;
+    e.t.textContent = `${Math.min(e.numero, e.nombre)} sur ${e.nombre}` + (vitesse > 0 ? `, ${taille(vitesse)}/s` : "") + (reste > 60 ? `, ${duree(reste)}` : "");
   }
+  async function ouvrier() {
+    while (e.file.length && !e.arret) {
+      const {x, dossier} = e.file.shift(), a = {partis: 0};
+      e.numero++;
+      const envoi = televerser(x, dossier, n => { a.partis = Math.min(n, x.f.size); montrer(); });
+      e.actifs.set(envoi, a);
+      montrer();
+      try { await envoi.fin; e.reussis++; } catch (err) { if (err.message) erreurs.push(`${x.f.name} : ${err.message}`); }
+      e.actifs.delete(envoi);
+      e.fait += x.f.size;
+      montrer();
+      if (vueActuelle && ++e.finis % 25 === 0) vueActuelle.recharger();
+    }
+  }
+  // un nouveau dépôt peut arriver pendant que les derniers fichiers partent
+  while (e.file.length && !e.arret) await Promise.all(Array.from({length: PARALLELES}, ouvrier));
+  if (vueActuelle) vueActuelle.recharger();
   removeEventListener("beforeunload", retenir);
   enCours = null;
   e.noeud.remove();
