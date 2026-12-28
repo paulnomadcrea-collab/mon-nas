@@ -1,0 +1,771 @@
+"use strict";
+const $app = document.getElementById("app");
+const SVG = "http://www.w3.org/2000/svg";
+
+// ---------- petits outils
+
+function el(tag, props = {}, ...enfants) {
+  const svg = ["svg", "path", "circle", "line", "text"].includes(tag);
+  const n = svg ? document.createElementNS(SVG, tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  n.append(...enfants.flat(3).filter(e => e != null && e !== false));
+  return n;
+}
+const TRACES = {
+  dossiers: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  disque: "M5 4h14l2 10v6H3v-6zM3 14h18M17 17v.01",
+  finder: "M4 5h16v11H4zM9 20h6M12 16v4", sortie: "M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M10 8l-4 4 4 4M6 12h9",
+  cpu: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4", ram: "M3 8h18v8H3zM7 16v3M12 16v3M17 16v3M8 11v2M12 11v2M16 11v2",
+  reseau: "M4 9a12 12 0 0 1 16 0M7 12.5a8 8 0 0 1 10 0M10 16a3.5 3.5 0 0 1 4 0M12 19v.01", batterie: "M3 8h15v8H3zM21 11v2M6 11v2M9 11v2M12 11v2",
+  fleche: "M8 16l8-8M9 8h7v7", dossier: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  plus: "M12 5v14M5 12h14", croix: "M6 6l12 12M18 6L6 18", points: "M12 5v.01M12 12v.01M12 19v.01",
+  envoi: "M12 16V5M7 10l5-5 5 5M5 19h14", grille: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+  liste: "M4 6h16M4 12h16M4 18h16", corbeille: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13", telecharger: "M12 4v11M7 10l5 5 5-5M5 20h14",
+  crayon: "M4 20l1-4L16 5l3 3L8 19z", gauche: "M15 5l-7 7 7 7", droite: "M9 5l7 7-7 7", alerte: "M12 4l9 16H3zM12 10v4M12 17v.01",
+  image: "M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15 9v.01", video: "M4 6h11v12H4zM15 11l5-3v8l-5-3",
+  son: "M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0",
+  pdf: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6", fichier: "M6 3h8l4 4v14H6zM14 3v4h4", retour: "M9 7L4 12l5 5M4 12h11a5 5 0 0 1 5 5",
+};
+const icone = nom => el("svg", {class: "i", viewBox: "0 0 24 24", "aria-hidden": "true"}, el("path", {d: TRACES[nom]}));
+const iconeDossier = () => icone("dossier");
+const bouton = (ico, libelle, action, classe = "", props = {}) =>
+  el("button", {type: "button", class: "bt " + classe, onclick: action, "aria-label": libelle, title: libelle, ...props}, icone(ico), el("span", {}, libelle));
+const boutonIcone = (ico, libelle, action, classe = "") =>
+  el("button", {type: "button", class: "bt " + classe, onclick: action, "aria-label": libelle, title: libelle}, icone(ico));
+
+function taille(o) {
+  if (o == null) return "";
+  const u = ["o", "Ko", "Mo", "Go", "To"];
+  let i = 0;
+  while (o >= 1000 && i < 4) { o /= 1000; i++; }
+  return o.toLocaleString("fr-FR", {maximumFractionDigits: i > 2 && o < 100 ? 1 : 0}) + " " + u[i];
+}
+const decoupe = t => { const i = t.lastIndexOf(" "); return [t.slice(0, i), t.slice(i + 1)]; };
+const memoire = o => (o / 1024 ** 3).toLocaleString("fr-FR", {maximumFractionDigits: 1}) + " Go";
+const jour = s => new Date(s * 1000).toLocaleDateString("fr-FR", {day: "numeric", month: "short", year: "numeric"});
+function duree(s) {
+  const j = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return j ? `${j} j ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}
+const memo = {
+  lire(k, d) { try { return localStorage.getItem(k) || d; } catch { return d; } },
+  ecrire(k, v) { try { localStorage.setItem(k, v); } catch { /* navigation privée */ } },
+};
+
+async function api(chemin, corps) {
+  let r;
+  try {
+    r = await fetch("/api/" + chemin, corps === undefined ? {} :
+      {method: "POST", headers: {"X-Mon-NAS": "1", "Content-Type": "application/json"}, body: JSON.stringify(corps)});
+  } catch { throw new Error("Le NAS ne répond pas."); }
+  const v = await r.json().catch(() => ({}));
+  if (r.status === 401 && chemin !== "connexion") { pageConnexion(); throw new Error(""); }
+  if (!r.ok) throw new Error(v.erreur || "Quelque chose n'a pas marché.");
+  return v;
+}
+const urlFichier = (c, dl) => `/api/fichier?chemin=${encodeURIComponent(c)}${dl ? "&dl=1" : ""}`;
+const urlMini = (e, grand) => `/api/miniature?chemin=${encodeURIComponent(e.chemin)}&m=${e.modifie}${grand ? "&grand=1" : ""}`;
+const lien = c => "#/fichiers/" + c.split("/").map(encodeURIComponent).join("/");
+
+function message(texte, action, libelle) {
+  if (!texte) return;
+  const m = el("div", {class: "message"}, el("span", {}, texte),
+    action && el("button", {class: "bt", onclick() { m.remove(); action(); }}, libelle));
+  document.getElementById("messages").append(m);
+  setTimeout(() => m.remove(), action ? 9000 : 5000);
+}
+const essayer = f => async (...a) => { try { await f(...a); } catch (e) { message(e.message); } };
+
+function dialogue(titre, contenu, classe = "") {
+  const d = el("dialog", {class: classe, "aria-label": titre}, contenu);
+  d.addEventListener("close", () => d.remove());
+  d.addEventListener("click", e => { if (e.target === d) d.close(); });
+  document.body.append(d);
+  d.showModal();
+  return d;
+}
+function formulaire(titre, champs, libelle, action) {
+  const erreur = el("p", {class: "erreur", role: "alert"});
+  const entrees = champs.map(c => el("input", {class: "champ", name: c.nom, value: c.valeur || "", placeholder: c.exemple, required: true, autocomplete: "off", autocapitalize: c.brut ? "none" : null}));
+  const d = dialogue(titre, el("form", {async onsubmit(e) {
+    e.preventDefault();
+    try { await action(...entrees.map(i => i.value.trim())); d.close(); } catch (x) { erreur.textContent = x.message; }
+  }}, el("h2", {}, titre), champs.map((c, i) => el("label", {}, c.libelle, entrees[i])), erreur,
+  el("div", {class: "actions"}, el("button", {type: "button", class: "bt", onclick: () => d.close()}, "Annuler"), el("button", {class: "bt plein"}, libelle))));
+  entrees[0].focus();
+  const point = entrees[0].value.lastIndexOf(".");
+  entrees[0].setSelectionRange(0, point > 0 && !champs[0].dossier ? point : entrees[0].value.length);
+}
+
+// ---------- connexion
+
+function pageConnexion() {
+  arreterSuivi();
+  document.querySelectorAll("dialog").forEach(d => d.close());
+  const erreur = el("p", {class: "erreur", role: "alert"});
+  const mdp = el("input", {class: "champ", type: "password", autocomplete: "current-password", required: true, "aria-label": "Mot de passe", placeholder: "Mot de passe"});
+  const go = el("button", {class: "bt plein"}, "Se connecter");
+  $app.replaceChildren(el("div", {class: "entree"}, el("img", {class: "fond", src: "/relief.webp", alt: ""}), el("form", {async onsubmit(e) {
+    e.preventDefault();
+    go.disabled = true;
+    try { await api("connexion", {motdepasse: mdp.value}); router(); }
+    catch (x) { erreur.textContent = x.message; mdp.select(); }
+    go.disabled = false;
+  }}, el("h1", {}, "Mon NAS"), el("p", {class: "doux"}, "Tes photos, rushes et dossiers, où que tu sois."), mdp, erreur, go)));
+  mdp.focus();
+}
+
+// ---------- cadre commun
+
+function cadre(vue, contenu) {
+  const onglet = (id, href, ico, nom) => el("a", {class: "onglet", href, "aria-label": nom, "aria-current": vue === id ? "page" : null}, icone(ico), el("span", {}, nom));
+  $app.replaceChildren(
+    el("header", {class: "barre"},
+      el("a", {class: "marque", href: "#/", "aria-label": "Mon NAS, accueil"}, el("img", {src: "/icone.png", alt: ""}), el("span", {}, "Mon NAS")),
+      el("nav", {class: "onglets", "aria-label": "Navigation"},
+        onglet("accueil", "#/", "grille", "Tableau de bord"), onglet("fichiers", "#/fichiers", "dossiers", "Fichiers"), onglet("corbeille", "#/corbeille", "corbeille", "Corbeille")),
+      boutonIcone("sortie", "Se déconnecter", essayer(async () => { await api("deconnexion", {}); pageConnexion(); }), "rond")),
+    el("main", {class: vue}, contenu));
+}
+
+// ---------- tableau de bord
+
+let minuteur = null, generation = 0;
+const historique = [];
+function arreterSuivi() { vueActuelle = null; clearTimeout(minuteur); minuteur = null; generation++; }
+
+function carte(ico, titre, {action, classe = ""} = {}) {
+  const sous = el("p", {class: "sous num"}, "\u00a0"), valeur = el("span", {class: "valeur num"}, "–"), unite = el("span", {class: "unite"});
+  const dessin = el("div", {class: "dessin", "aria-hidden": "true"});
+  return {
+    noeud: el("section", {class: "carte " + classe},
+      el("div", {class: "haut"}, el("span", {class: "pastille"}, icone(ico)), action && el("a", {class: "aller", href: action[1], "aria-label": action[0], title: action[0]}, icone("fleche"))),
+      el("h2", {}, titre), sous, el("div", {class: "bas"}, el("p", {}, valeur, unite), dessin)),
+    maj(v, u, s, ...d) { valeur.textContent = v; unite.textContent = u; sous.textContent = s || "\u00a0"; dessin.replaceChildren(...d); },
+  };
+}
+function trace(series, max, classes) {
+  const L = 120, H = 44, n = 40;
+  return el("svg", {viewBox: `0 0 ${L} ${H}`, class: "ligne"}, series.map((s, k) => {
+    const p = s.slice(-n), pts = p.map((v, i) => [(n - p.length + i) * (L - 8) / (n - 1) + 2, H - 4 - v / max * (H - 10)]);
+    const [x, y] = pts[pts.length - 1];
+    return [el("path", {class: classes[k], d: pts.map((q, i) => (i ? "L" : "M") + q[0].toFixed(1) + " " + q[1].toFixed(1)).join("")}), el("circle", {class: classes[k], cx: x, cy: y, r: 3})];
+  }));
+}
+
+function accueil() {
+  arreterSuivi();
+  const moi = generation;
+  const titre = el("h1", {}, "Mon NAS"), date = el("p", {class: "doux"}), avis = el("div", {class: "avis"});
+  const repere = el("p", {class: "repere"});
+  const espace = carte("disque", "Espace libre", {classe: "degrade", action: ["Ouvrir les fichiers", "#/fichiers"]});
+  const cpu = carte("cpu", "Processeur"), ram = carte("ram", "Mémoire"), reseau = carte("reseau", "Réseau"), batterie = carte("batterie", "Batterie");
+  const finder = carte("finder", "Partage Finder", {action: ["Ouvrir dans le Finder", `smb://${location.hostname}`]});
+  const groupes = el("div", {class: "groupes"}), racc = el("div", {class: "raccourcis"});
+  let gestion = false, liste = [], blocs = [], dernier = null;
+
+  function horloge() {
+    const n = new Date(), d = n.toLocaleDateString("fr-FR", {weekday: "long", day: "numeric", month: "long"});
+    date.textContent = `${d[0].toUpperCase() + d.slice(1)}, ${n.toLocaleTimeString("fr-FR", {hour: "2-digit", minute: "2-digit"})}`;
+  }
+
+  function afficher(e) {
+    dernier = e;
+    historique.push({cpu: e.cpu || 0, recu: e.reseau ? e.reseau.recu : 0, envoye: e.reseau ? e.reseau.envoye : 0});
+    if (historique.length > 60) historique.shift();
+
+    const partages = (e.disques || []).filter(d => d.partage), libre = partages.reduce((s, d) => s + d.total - d.utilise, 0);
+    const [lv, lu] = decoupe(taille(libre));
+    espace.maj(partages.length ? lv : "–", partages.length ? lu : "", partages.length > 1 ? `Sur ${partages.length} disques partagés` : partages.length ? `Sur ${partages[0].nom}` : "Disque non branché");
+
+    const barres = historique.slice(-18).map(h => { const b = el("i"); b.style.height = Math.max(6, h.cpu) + "%"; return b; });
+    cpu.maj(e.cpu == null ? "–" : Math.round(e.cpu), "%", e.cpu == null ? "Mesure en cours" : e.cpu > 85 ? "Très sollicité" : e.cpu > 50 ? "Sollicité" : "Tranquille", el("div", {class: "barres"}, barres));
+    if (e.ram) {
+      const p = e.ram.utilise / e.ram.total * 100;
+      ram.maj(Math.round(p), "%", `${memoire(e.ram.utilise)} sur ${memoire(e.ram.total)}`, el("div", {class: "points"}, [10, 30, 50, 70, 90].map(s => el("i", {class: p >= s ? "plein" : ""}))));
+    }
+    const [rv, ru] = decoupe(taille(e.reseau ? e.reseau.recu : 0));
+    const max = Math.max(1e5, ...historique.flatMap(h => [h.recu, h.envoye]));
+    reseau.maj(rv, ru + "/s reçus", `Envoi ${taille(e.reseau ? e.reseau.envoye : 0)}/s`, trace([historique.map(h => h.envoye), historique.map(h => h.recu)], max, ["pale", "fort"]));
+    const b = e.batterie;
+    if (b) {
+      const niveau = el("i");
+      niveau.style.width = b.niveau + "%";
+      batterie.maj(b.niveau, "%", [b.secteur ? "Sur secteur" : "Débranchée", b.sante && b.sante.cycles != null && `${b.sante.cycles} cycles`].filter(Boolean).join(", "), el("div", {class: "reglette"}, niveau));
+    } else batterie.maj("–", "", "Aucune batterie");
+    finder.maj(e.finder ? "Actif" : "Inactif", "", e.finder ? "Les disques s'ouvrent sur ton Mac" : "À activer dans Partage");
+    repere.replaceChildren(el("b", {}, e.nom), e.demarre ? `Allumé depuis ${duree(e.heure - e.demarre)}` : "En ligne");
+    repere.hidden = false;
+    version.textContent = `Mon NAS, version ${e.version}`;
+    for (const g of blocs) g.maj(e);
+
+    const alertes = [];
+    for (const n of e.absents || []) alertes.push(`« ${n} » n'est pas branché. Vérifie son câble et son alimentation.`);
+    if (b && !b.secteur) alertes.push("Le MacBook n'est plus sur secteur : il s'éteindra quand la batterie sera vide.");
+    if (b && b.sante && b.sante.etat && !["Good", "Normal"].includes(b.sante.etat))
+      alertes.push("macOS signale une batterie à faire contrôler. Si le trackpad se soulève ou si le châssis se déforme, débranche le Mac et ne l'utilise plus.");
+    for (const d of e.disques || []) {
+      if (d.smart === "Failing") alertes.push(`Le disque « ${d.nom} » annonce une panne (SMART). Copie tes fichiers ailleurs dès maintenant.`);
+      if (d.utilise / d.total > .92) alertes.push(`Le disque « ${d.nom} » est presque plein.`);
+    }
+    titre.textContent = !alertes.length ? "Tout fonctionne" : alertes.length > 1 ? `${alertes.length} points à vérifier` : "Un point à vérifier";
+    const cle = JSON.stringify([alertes, e.nouveaux, e.maj && e.maj.version]);
+    if (cle !== avis.dataset.cle) {  // ne pas redessiner sous le doigt
+      avis.dataset.cle = cle;
+      const maj = e.maj && el("div", {class: "nouveau"}, el("p", {}, el("b", {}, `Version ${e.maj.version}`), " disponible pour Mon NAS."),
+        el("div", {}, el("button", {class: "bt plein", onclick: () => mettreAJour(dernier)}, "Voir")));
+      avis.replaceChildren(...(maj ? [maj] : []), ...(e.nouveaux || []).map(n => el("div", {class: "nouveau"}, el("p", {}, el("b", {}, n), " est branché. L'ajouter au NAS ?"),
+        el("div", {}, el("button", {class: "bt plein", onclick: essayer(async () => { await api("disques/ajouter", {nom: n}); message(`« ${n} » est sur le NAS.`); accueil(); })}, "Ajouter"),
+          el("button", {class: "bt", onclick: essayer(async () => { await api("disques/ignorer", {nom: n}); accueil(); })}, "Ignorer")))),
+      ...alertes.map(a => el("p", {role: "alert"}, icone("alerte"), el("span", {}, a))));
+    }
+  }
+
+  // Un groupe par stockage : la carte du disque, puis ses dossiers
+  function groupe(nom, href, rang, dossiers, vide) {
+    const c = {nom: el("h3", {}, nom), detail: el("p", {class: "sous"}, "\u00a0"), v: el("span", {class: "valeur num"}, "–"), libre: el("p", {class: "num"}), barre: el("i"), pied: el("p", {class: "sous num"}, "\u00a0")};
+    const carteDisque = el("a", {class: "disque " + ["lagon", "braise", "prune", "mousse"][rang % 4], href, draggable: "false", "data-depot": nom, "data-nom": nom || "Disque"},
+      el("div", {class: "entete"}, el("span", {class: "pastille"}, icone("disque")), el("div", {}, c.nom, c.detail)),
+      el("div", {class: "bas"}, el("p", {}, c.v, el("span", {class: "unite"}, "% utilisés")), c.libre),
+      el("div", {class: "piste"}, c.barre), c.pied);
+    blocs.push({maj(e) {
+      const d = (e.disques || []).find(x => nom ? x.stockages.includes(nom) : x.partage);
+      if (!d) { c.v.textContent = "–"; c.libre.textContent = "Non branché"; c.barre.style.width = "0"; return; }
+      if (!nom) c.nom.textContent = d.nom;
+      const p = d.utilise / d.total * 100;
+      c.detail.textContent = [d.format, d.smart === "Verified" ? "SMART correct" : d.smart === "Failing" ? "SMART en échec" : null].filter(Boolean).join(", ") || "Stockage";
+      c.v.textContent = p > 0 && p < 1 ? "<1" : Math.round(p);
+      c.libre.replaceChildren(el("span", {class: "sous"}, "Libre"), taille(d.total - d.utilise));
+      c.barre.style.width = Math.max(p, 1.5) + "%";
+      c.pied.textContent = `${taille(d.utilise)} sur ${taille(d.total)}`;
+    }});
+    return el("div", {class: "groupe"}, carteDisque,
+      el("div", {class: "dossiers"}, dossiers.length ? dossiers.map(d => el("a", {class: "dossier", href: lien(d.chemin), draggable: "false", "data-depot": d.chemin, "data-nom": d.nom}, iconeDossier(), el("span", {class: "nom"}, d.nom))) : el("p", {class: "rien"}, vide)));
+  }
+  const garder = l => trier(l).filter(e => e.genre === "dossier").slice(0, 12);
+
+  function dessinerRaccourcis() {
+    racc.replaceChildren(...liste.map((r, i) => gestion
+      ? el("button", {type: "button", class: "raccourci", "aria-label": `Retirer ${r.nom}`, onclick: essayer(async () => {
+        liste = await api("raccourcis", {raccourcis: liste.filter((_, j) => j !== i)});
+        if (!liste.length) gestion = false;
+        dessinerRaccourcis();
+      })}, r.nom, icone("croix"))
+      : el("a", {class: "raccourci", href: r.url, target: "_blank", rel: "noopener noreferrer"}, r.nom, icone("fleche"))),
+    el("button", {type: "button", class: "raccourci creux", onclick: ajouter}, icone("plus"), "Ajouter un raccourci"));
+    modifier.hidden = !liste.length;
+    modifier.textContent = gestion ? "Terminé" : "Modifier";
+  }
+  function ajouter() {
+    formulaire("Ajouter un raccourci", [{nom: "nom", libelle: "Nom", exemple: "Ma box", dossier: true}, {nom: "url", libelle: "Adresse", exemple: "http://192.168.1.1", brut: true}], "Ajouter", async (nom, url) => {
+      if (!/^[a-z]+:\/\//i.test(url)) url = "http://" + url;
+      liste = await api("raccourcis", {raccourcis: [...liste, {nom, url}]});
+      dessinerRaccourcis();
+    });
+  }
+  const modifier = el("button", {type: "button", class: "bt clair", onclick() { gestion = !gestion; dessinerRaccourcis(); }}, "Modifier");
+  repere.hidden = true;
+  const version = el("p", {class: "num"}, "Mon NAS");
+
+  cadre("accueil", [
+    el("div", {class: "scene-haute"},
+      el("div", {class: "hero"}, titre, date, avis, el("div", {class: "relief"}, el("img", {src: "/relief.webp", alt: ""}), repere)),
+      el("div", {class: "cartes"}, espace.noeud, cpu.noeud, ram.noeud, reseau.noeud, batterie.noeud, finder.noeud)),
+    el("div", {class: "bandeau"}, el("div", {class: "dedans"},
+      el("div", {class: "section"}, el("h2", {}, "Disques et dossiers"), el("button", {type: "button", class: "bt clair", onclick: gererDisques}, "Gérer les disques")), groupes,
+      el("div", {class: "section"}, el("h2", {}, "Raccourcis"), modifier), racc,
+      el("footer", {class: "pied"}, version, el("button", {type: "button", class: "bt clair", onclick: () => mettreAJour(dernier || {})}, "Mettre à jour"))))]);
+
+  dessinerRaccourcis();
+  api("raccourcis").then(l => { liste = l; dessinerRaccourcis(); }).catch(() => {});
+  (async () => {
+    try {
+      const r = await api("fichiers?chemin=");
+      const vide = "Aucun dossier ici pour l'instant.";
+      const noeuds = !r.stockages ? [groupe("", "#/fichiers", 0, garder(r.elements), vide)]
+        : await Promise.all(r.elements.map(async (d, i) => {
+          try { return groupe(d.nom, lien(d.chemin), i, garder((await api("fichiers?chemin=" + encodeURIComponent(d.chemin))).elements), vide); }
+          catch (e) { return groupe(d.nom, lien(d.chemin), i, [], e.message); }
+        }));
+      groupes.replaceChildren(...noeuds);
+      if (dernier) for (const g of blocs) g.maj(dernier);
+    } catch (e) { if (e.message) groupes.replaceChildren(el("p", {class: "rien"}, e.message)); }
+  })();
+
+  let panne = false;
+  (async function suivre() {
+    horloge();
+    let attente = 3000;
+    if (!document.hidden) {
+      try {
+        const e = await api("etat");
+        if (moi !== generation) return;
+        if (e.disques) afficher(e); else attente = 700;
+        panne = false;
+      } catch (x) {
+        if (moi !== generation) return;
+        if (!panne) { message(x.message); titre.textContent = "Le NAS ne répond pas"; }
+        panne = true;
+      }
+    }
+    minuteur = setTimeout(suivre, attente);
+  })();
+}
+
+// ---------- mise à jour
+
+const enBase64 = f => new Promise((ok, non) => { const l = new FileReader(); l.onload = () => ok(l.result.split(",")[1] || ""); l.onerror = non; l.readAsDataURL(f); });
+
+function mettreAJour(etat) {
+  let paquet = null, occupe = false, annonce = etat.maj;
+  const erreur = el("p", {class: "erreur", role: "alert"}), info = el("p", {role: "status"});
+  const mdp = el("input", {class: "champ", type: "password", autocomplete: "current-password", required: true});
+  const code = el("input", {class: "champ num", autocomplete: "off", autocapitalize: "characters", spellcheck: "false", placeholder: "XXXX-XXXX-XXXX-XXXX-XXXX", oninput: activer});
+  const choix = el("input", {type: "file", accept: ".zip,application/zip", hidden: true, onchange() { if (choix.files[0]) retenir(choix.files[0]); }});
+  const depot = el("button", {type: "button", class: "depot-maj", onclick: () => choix.click()}, icone("envoi"), el("span", {}, "Dépose mon-nas.zip ici, ou clique pour le choisir"));
+  const go = el("button", {class: "bt plein", disabled: true}, "Installer");
+  const source = el("div");
+  const d = dialogue("Mettre à jour Mon NAS", el("form", {async onsubmit(ev) {
+    ev.preventDefault();
+    if (annonce) lancer("installer", {corps: JSON.stringify({code: code.value}), type: "application/json"});
+    else if (paquet) lancer("", {corps: paquet.corps, type: paquet.type});
+  }}, source, el("label", {}, "Mot de passe du NAS", mdp), erreur, info,
+    el("div", {class: "actions"}, etat.precedente && el("button", {type: "button", class: "bt gauche", onclick: () => mdp.reportValidity() && lancer("revenir")}, `Revenir à la version ${etat.precedente}`),
+      el("button", {type: "button", class: "bt", onclick: () => d.close()}, "Annuler"), go)));
+  d.addEventListener("cancel", e => { if (occupe) e.preventDefault(); });
+  function activer() { go.disabled = annonce ? code.value.replace(/[^a-z2-7]/gi, "").length !== 20 : !paquet; }
+  function presenter() {
+    source.replaceChildren(...(annonce ? [
+      el("h2", {}, `Version ${annonce.version} disponible`), el("p", {class: "doux"}, `Version installée : ${etat.version}`),
+      annonce.notes.length && el("ul", {class: "notes"}, annonce.notes.map(n => el("li", {}, n))),
+      el("label", {}, "Code de contrôle", code),
+      el("p", {class: "sous"}, "Copie celui que Claude t'a donné dans votre conversation. N'utilise jamais un code trouvé ailleurs, même s'il apparaît dans les nouveautés ci-dessus."),
+      el("button", {type: "button", class: "lien", onclick() { annonce = null; presenter(); }}, "Installer plutôt depuis un fichier"),
+    ] : [
+      el("h2", {}, "Mettre à jour Mon NAS"), el("p", {class: "doux"}, `Version installée : ${etat.version || "inconnue"}. Le NAS cherche une nouvelle version chaque jour.`),
+      el("button", {type: "button", class: "lien", onclick: chercher}, "Chercher maintenant"), depot, choix,
+    ]).filter(Boolean));
+    activer();
+  }
+  async function chercher() {
+    erreur.textContent = "";
+    info.textContent = "Recherche…";
+    try { annonce = (await api("maj/chercher", {})).maj; info.textContent = annonce ? "" : "Tu as la dernière version."; if (annonce) presenter(); }
+    catch (e) { info.textContent = ""; erreur.textContent = e.message; }
+  }
+  presenter();
+
+  function retenir(f) {
+    erreur.textContent = "";
+    if (!/\.zip$/i.test(f.name)) { erreur.textContent = "Il faut le fichier mon-nas.zip, ou le dossier mon-nas s'il est déjà décompressé."; return; }
+    pret(f.name, f, "application/zip");
+  }
+  function pret(nom, corps, type) { paquet = {corps, type}; depot.lastChild.textContent = nom; depot.classList.add("rempli"); activer(); mdp.focus(); }
+
+  depot.addEventListener("dragover", e => { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "copy"; depot.classList.add("survol"); });
+  depot.addEventListener("dragleave", () => depot.classList.remove("survol"));
+  depot.addEventListener("drop", async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    depot.classList.remove("survol");
+    const i = e.dataTransfer.items[0], entree = i && i.webkitGetAsEntry && i.webkitGetAsEntry(), f = e.dataTransfer.files[0];
+    if (!entree || !entree.isDirectory) { if (f) retenir(f); return; }
+    try {  // Safari décompresse parfois le .zip tout seul
+      const liste = [], fichiers = {};
+      await parcourir(entree, "", liste);
+      if (liste.length > 200) throw new Error();
+      for (const x of liste) fichiers[`${x.sous}/${x.f.name}`.replace(/^[^/]*\//, "")] = await enBase64(x.f);
+      pret(entree.name, JSON.stringify({fichiers}), "application/json");
+    } catch { erreur.textContent = "Impossible de lire ce dossier."; }
+  });
+
+  async function lancer(action, envoi) {
+    if (occupe) return;
+    occupe = true;
+    erreur.textContent = "";
+    info.textContent = "Vérification de la nouvelle version…";
+    d.querySelectorAll("button, input").forEach(b => { b.disabled = true; });
+    try {
+      const {jeton} = await api("maj/autoriser", {motdepasse: mdp.value});
+      const r = await fetch(action ? "/api/maj/" + action : "/api/maj", {method: action ? "POST" : "PUT", headers: {"X-Mon-NAS": "1", "X-Maj": jeton, "Content-Type": envoi ? envoi.type : "application/json"}, body: envoi ? envoi.corps : "{}"});
+      const v = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(v.erreur || "La mise à jour a échoué. Rien n'a été changé.");
+      info.textContent = "Installation faite. Le NAS redémarre…";
+      arreterSuivi();
+      await new Promise(ok => setTimeout(ok, 2500));
+      for (let i = 0; i < 40; i++) {
+        try { if ((await fetch("/manifest.webmanifest", {cache: "no-store"})).ok) { location.reload(); return; } } catch { /* pas encore prêt */ }
+        await new Promise(ok => setTimeout(ok, 1500));
+      }
+      info.textContent = "";
+      erreur.textContent = "Le NAS tarde à revenir. Recharge la page dans une minute.";
+    } catch (e) {
+      info.textContent = "";
+      erreur.textContent = e.message;
+      d.querySelectorAll("button, input").forEach(b => { b.disabled = false; });
+      activer();
+      mdp.select();
+    }
+    occupe = false;
+  }
+}
+
+// ---------- gestion des disques
+
+function gererDisques() {
+  const corps = el("div"), d = dialogue("Disques du NAS", [el("h2", {}, "Disques du NAS"), corps, el("div", {class: "actions"}, el("button", {type: "button", class: "bt plein", onclick: () => d.close()}, "Terminé"))], "large");
+  let vu = "", change = false, occupe = false;
+  const agir = (chemin, donnees, texte) => async () => {
+    if (occupe) return;
+    occupe = true;
+    corps.classList.add("attente");
+    try { afficher(await api("disques/" + chemin, donnees)); change = true; if (texte) message(texte); } catch (e) { erreur.textContent = e.message; }
+    corps.classList.remove("attente");
+    occupe = false;
+  };
+  const erreur = el("p", {class: "erreur", role: "alert"});
+  const ligne = (nom, detail, ...boutons) => el("li", {}, el("span", {class: "pastille"}, icone("disque")), el("div", {class: "texte"}, el("b", {}, nom), el("p", {class: "sous num"}, detail)), el("div", {class: "boutons"}, boutons));
+  const b = (libelle, f, classe = "cadre") => el("button", {type: "button", class: "bt " + classe, onclick: f}, libelle);
+  function retirer(x) {
+    const c = dialogue(`Retirer ${x.nom}`, [el("h2", {}, `Retirer « ${x.nom} » du NAS ?`), el("p", {}, "Ses fichiers restent sur le disque. Tu pourras l'ajouter de nouveau quand tu veux."),
+      el("div", {class: "actions"}, el("button", {class: "bt", onclick: () => c.close()}, "Annuler"), el("button", {class: "bt plein", onclick() { c.close(); agir("retirer", {nom: x.nom})(); }}, "Retirer"))]);
+  }
+  function afficher(r) {
+    const cle = JSON.stringify(r);
+    if (cle === vu) return;
+    vu = cle;
+    erreur.textContent = "";
+    corps.replaceChildren(erreur, el("ul", {class: "lignes-disques"}, r.ajoutes.map(x => ligne(x.nom, x.present ? `${taille(x.libre)} libres sur ${taille(x.total)}` : "Non branché",
+        x.present && !x.interne && b("Éjecter", agir("ejecter", {nom: x.nom}, `Tu peux débrancher « ${x.nom} ».`)),
+        r.ajoutes.length > 1 && b("Retirer", () => retirer(x), "")))),
+      el("h3", {}, "À ajouter"),
+      r.disponibles.length || !r.interne ? el("ul", {class: "lignes-disques"},
+        r.disponibles.map(x => ligne(x.nom, [`${taille(x.libre)} libres sur ${taille(x.total)}`, x.format, x.time_machine && "sauvegarde Time Machine", x.lecture_seule && "lecture seule sur ce Mac"].filter(Boolean).join(", "),
+          !x.time_machine && b("Ajouter", agir("ajouter", {nom: x.nom}, `« ${x.nom} » est sur le NAS.`), "plein"))),
+        !r.interne && ligne("Disque interne du MacBook", "Un dossier « Stockage NAS » réservé au NAS", b("Ajouter", agir("interne", {}, "Le disque interne est sur le NAS."), "plein"))) : "",
+      el("p", {class: "doux aide"}, "Branche un disque au MacBook : il apparaît ici en quelques secondes."));
+  }
+  (async function suivre() {
+    if (!d.isConnected) return;
+    if (!occupe) try { const r = await api("disques"); if (!occupe && d.isConnected) afficher(r); } catch (e) { erreur.textContent = e.message; if (!erreur.isConnected) corps.replaceChildren(erreur); }
+    setTimeout(suivre, 3000);
+  })();
+  d.addEventListener("close", () => { if (change) router(); });
+}
+
+// ---------- envoi de fichiers
+
+let vueActuelle = null, enCours = null;
+
+const lireDossier = lecteur => new Promise((ok, non) => lecteur.readEntries(ok, non));
+const lireFichier = entree => new Promise((ok, non) => entree.file(ok, non));
+async function parcourir(entree, sous, sortie) {
+  if (entree.name.startsWith(".")) return;  // .DS_Store et autres fichiers cachés
+  if (entree.isFile) { sortie.push({f: await lireFichier(entree), sous}); return; }
+  const lecteur = entree.createReader(), ici = sous ? `${sous}/${entree.name}` : entree.name;
+  for (let lot; (lot = await lireDossier(lecteur)).length;) for (const e of lot) await parcourir(e, ici, sortie);
+}
+
+// Écarte ce qui est déjà là à l'identique (nom, taille et date) : un dépôt interrompu peut être refait.
+async function dejaPresents(liste, dossier) {
+  const connus = new Map();
+  for (const sous of new Set(liste.map(x => x.sous))) {
+    const c = [dossier, sous].filter(Boolean).join("/");
+    try { connus.set(sous, new Map((await api("fichiers?chemin=" + encodeURIComponent(c))).elements.map(e => [e.nom.normalize(), e]))); } catch { /* dossier pas encore créé */ }
+  }
+  return liste.filter(({f, sous}) => {
+    const e = connus.get(sous) && connus.get(sous).get(f.name.normalize());
+    return !(e && e.taille === f.size && Math.abs(e.modifie - f.lastModified / 1000) < 2);
+  });
+}
+
+function televerser({f, sous}, dossier, progres) {
+  const x = new XMLHttpRequest();
+  const fin = new Promise((ok, non) => {
+    x.open("PUT", `/api/fichier?dossier=${encodeURIComponent(dossier)}&sous=${encodeURIComponent(sous)}&nom=${encodeURIComponent(f.name)}&date=${Math.round(f.lastModified)}`);
+    x.setRequestHeader("X-Mon-NAS", "1");
+    x.upload.onprogress = e => progres(e.loaded);
+    x.onload = () => { if (x.status === 200) return ok(); let r = {}; try { r = JSON.parse(x.responseText); } catch { /* réponse vide */ } non(new Error(r.erreur || "envoi refusé")); };
+    x.onerror = () => non(new Error("connexion interrompue"));
+    x.onabort = () => non(new Error(""));
+    x.send(f);
+  });
+  return {fin, arreter: () => x.abort()};
+}
+
+const pluriel = (n, un, plusieurs) => `${n} ${n > 1 ? plusieurs : un}`;
+
+async function envoyer(liste, dossier) {
+  const tous = liste.length;
+  if (!tous) return message("Il n'y a aucun fichier à envoyer.");
+  try {
+    liste = await dejaPresents(liste, dossier);
+    const besoin = liste.reduce((s, x) => s + x.f.size, 0), {libre} = await api("place?dossier=" + encodeURIComponent(dossier));
+    if (besoin > libre) return message(`Pas assez de place : il faut ${taille(besoin)}, il reste ${taille(libre)}.`);
+  } catch (e) { return message(e.message); }
+  const ignores = tous - liste.length;
+  if (!liste.length) return message(tous > 1 ? "Ces fichiers sont déjà sur le NAS." : "Ce fichier est déjà sur le NAS.");
+
+  if (!enCours) {  // un seul bandeau de progression, même après plusieurs dépôts
+    const t = el("span", {class: "num"}), p = el("progress", {max: 1, value: 0, "aria-label": "Progression de l'envoi"});
+    const e = enCours = {file: [], total: 0, nombre: 0, fait: 0, numero: 0, reussis: 0, ignores: 0, t, p, arret: false, courant: null};
+    e.noeud = el("div", {class: "message"}, t, p, el("button", {class: "bt", onclick() { e.arret = true; if (e.courant) e.courant.arreter(); }}, "Arrêter"));
+    document.getElementById("messages").append(e.noeud);
+    setTimeout(vider);
+  }
+  enCours.file.push(...liste.map(x => ({x, dossier})));
+  enCours.total += liste.reduce((s, x) => s + x.f.size, 0);
+  enCours.nombre += liste.length;
+  enCours.ignores += ignores;
+}
+
+async function vider() {
+  const e = enCours, erreurs = [], retenir = ev => ev.preventDefault();
+  addEventListener("beforeunload", retenir);
+  while (e.file.length && !e.arret) {
+    const {x, dossier} = e.file.shift();
+    const montrer = n => { e.t.textContent = `Envoi ${e.numero} sur ${e.nombre}`; e.p.value = (e.fait + n) / (e.total || 1); };
+    e.numero++;
+    montrer(0);
+    try {
+      e.courant = televerser(x, dossier, montrer);
+      await e.courant.fin;
+      e.reussis++;
+    } catch (err) { if (err.message) erreurs.push(`${x.f.name} : ${err.message}`); }
+    e.fait += x.f.size;
+    const suite = e.file[0];
+    if (vueActuelle && (!suite || suite.dossier !== dossier || e.numero % 25 === 0)) vueActuelle.recharger();
+  }
+  removeEventListener("beforeunload", retenir);
+  enCours = null;
+  e.noeud.remove();
+  for (const m of erreurs.slice(0, 3)) message(m);
+  if (erreurs.length > 3) message(`${erreurs.length - 3} autres fichiers n'ont pas pu être envoyés.`);
+  const bilan = [e.reussis && pluriel(e.reussis, "fichier envoyé", "fichiers envoyés"), e.ignores && `${e.ignores} déjà sur le NAS`].filter(Boolean).join(", ");
+  if (bilan) message(bilan + ".");
+}
+
+// Dépôt : sur un dossier ou un disque visé, sinon dans le dossier affiché
+let glisse = null, visee = null;
+const cadreDepot = el("div", {id: "depot", hidden: true}, el("p", {}));
+document.body.append(cadreDepot);
+
+function cible(ev) {
+  const n = ev.target instanceof Element && ev.target.closest("[data-depot]");
+  if (n) return {n, chemin: n.dataset.depot, nom: n.dataset.nom};
+  if (!glisse && vueActuelle && vueActuelle.peut()) return {n: null, chemin: vueActuelle.chemin, nom: vueActuelle.chemin.split("/").pop() || "Fichiers"};
+  return null;
+}
+function viser(c, affiche) {
+  const bandeau = affiche && cadreDepot.hidden && document.querySelector(".bandeau");
+  if (bandeau) bandeau.scrollIntoView({behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "auto" : "smooth", block: "end"});
+  if (visee && visee !== (c && c.n)) visee.classList.remove("visee");
+  visee = c && c.n;
+  if (visee) visee.classList.add("visee");
+  cadreDepot.hidden = !affiche;
+  cadreDepot.classList.toggle("plein", !!c && !c.n);
+  cadreDepot.firstChild.textContent = c ? `${glisse ? "Déplacer" : "Déposer"} dans « ${c.nom} »` : "Vise un disque ou un dossier";
+}
+const accepte = ev => !document.querySelector("dialog, .entree") && (glisse || [...ev.dataTransfer.types].includes("Files"));
+
+addEventListener("dragstart", ev => {
+  const n = ev.target instanceof Element && ev.target.closest("[data-element]");
+  if (!n) return ev.preventDefault();
+  glisse = {chemin: n.dataset.element, nom: n.dataset.nom};
+  ev.dataTransfer.effectAllowed = "move";
+  ev.dataTransfer.setData("text/plain", glisse.nom);
+});
+addEventListener("dragend", () => { glisse = null; viser(null, false); });
+addEventListener("dragover", ev => {
+  ev.preventDefault();  // sinon le navigateur ouvrirait le fichier déposé
+  if (!accepte(ev)) { ev.dataTransfer.dropEffect = "none"; return; }
+  let c = cible(ev);
+  if (c && glisse && (c.chemin === glisse.chemin || c.chemin === glisse.chemin.split("/").slice(0, -1).join("/"))) c = null;
+  ev.dataTransfer.dropEffect = !c ? "none" : glisse ? "move" : "copy";
+  viser(c, true);
+});
+addEventListener("dragleave", ev => { if (!ev.relatedTarget) viser(null, false); });
+addEventListener("drop", essayer(async ev => {
+  ev.preventDefault();
+  const c = accepte(ev) && cible(ev), objet = glisse;
+  glisse = null;
+  viser(null, false);
+  if (!c) return;
+  if (objet) {
+    const avant = objet.chemin.split("/").slice(0, -1).join("/");
+    if (c.chemin === objet.chemin || c.chemin === avant) return;
+    const {chemin} = await api("deplacer", {chemin: objet.chemin, vers: c.chemin});
+    if (vueActuelle) vueActuelle.recharger();
+    message(`« ${objet.nom} » est dans « ${c.nom} ».`, essayer(async () => { await api("deplacer", {chemin, vers: avant}); if (vueActuelle) vueActuelle.recharger(); }), "Annuler");
+    return;
+  }
+  // À lire avant tout await : le navigateur vide la liste ensuite
+  const entrees = [...ev.dataTransfer.items].filter(i => i.kind === "file").map(i => i.webkitGetAsEntry ? i.webkitGetAsEntry() : null);
+  const simples = [...ev.dataTransfer.files], liste = [];
+  if (entrees.length && entrees.every(Boolean)) for (const e of entrees) await parcourir(e, "", liste);
+  else liste.push(...simples.map(f => ({f, sous: ""})));
+  await envoyer(liste, c.chemin);
+}));
+
+// ---------- fichiers
+
+const trier = l => [...l].sort((a, b) => (b.genre === "dossier") - (a.genre === "dossier") || a.nom.localeCompare(b.nom, "fr", {numeric: true, sensitivity: "base"}));
+
+function apercu(e) {
+  const boite = el("span", {class: "apercu"}, e.disque ? icone("disque") : e.genre === "dossier" ? iconeDossier() : icone(e.genre));
+  if (["image", "video", "pdf"].includes(e.genre) && e.modifie) {
+    const veille = new IntersectionObserver(v => {
+      if (!v[0].isIntersecting) return;
+      veille.disconnect();
+      const img = el("img", {alt: "", decoding: "async"});
+      img.addEventListener("load", () => boite.replaceChildren(img));
+      img.src = urlMini(e);
+    }, {rootMargin: "300px"});
+    veille.observe(boite);
+  }
+  return boite;
+}
+
+async function fichiers(chemin) {
+  arreterSuivi();
+  const moi = generation;
+  let creer, envoi, racineCommune = false, elements = [], mode = memo.lire("affichage", "grille");
+  const grille = el("ul", {class: "grille"}), infos = el("p", {class: "doux"}), zone = el("div", {}, infos, grille);
+  const morceaux = chemin ? chemin.split("/") : [];
+  const choix = el("input", {type: "file", multiple: true, hidden: true, onchange() { envoyer([...choix.files].map(f => ({f, sous: ""})), chemin); choix.value = ""; }});
+  let attente;
+  const recherche = el("input", {class: "champ", type: "search", placeholder: "Chercher dans tout le NAS", "aria-label": "Chercher dans tout le NAS", oninput() {
+    clearTimeout(attente);
+    attente = setTimeout(charger, 350);
+  }});
+  const vue = el("button", {type: "button", class: "bt", onclick() { mode = mode === "grille" ? "liste" : "grille"; memo.ecrire("affichage", mode); dessiner(); }});
+
+  cadre("fichiers", [el("div", {class: "outils"},
+    el("nav", {class: "fil", "aria-label": "Emplacement"}, morceaux.length ? el("a", {href: "#/fichiers"}, "Fichiers") : el("b", {}, "Fichiers"),
+      morceaux.map((m, i) => ["/", i === morceaux.length - 1 ? el("b", {}, m) : el("a", {href: lien(morceaux.slice(0, i + 1).join("/")), draggable: "false", "data-depot": morceaux.slice(0, i + 1).join("/"), "data-nom": m}, m)]).flat()),
+    recherche, vue,
+    creer = bouton("dossiers", "Nouveau dossier", () => formulaire("Nouveau dossier", [{nom: "nom", libelle: "Nom", dossier: true}], "Créer", async nom => { await api("dossier", {dossier: chemin, nom}); charger(); }), "cadre"),
+    envoi = bouton("envoi", "Envoyer", () => choix.click(), "plein"), choix), zone]);
+
+  if (!chemin) recherche.after(el("button", {type: "button", class: "bt cadre", onclick: gererDisques, "aria-label": "Gérer les disques"}, icone("disque"), el("span", {}, "Gérer les disques")));
+  vueActuelle = {chemin, recharger: () => moi === generation && charger(), peut: () => !racineCommune};
+
+  let demande = 0;
+  async function charger() {
+    const q = recherche.value.trim(), n = ++demande;
+    try {
+      const r = await api(q.length > 1 ? "recherche?q=" + encodeURIComponent(q) : "fichiers?chemin=" + encodeURIComponent(chemin));
+      if (moi !== generation || n !== demande) return;
+      elements = trier(r.elements);
+      if (q.length <= 1) creer.hidden = envoi.hidden = racineCommune = !!r.stockages;
+      infos.textContent = q.length > 1 ? `${elements.length} résultat${elements.length > 1 ? "s" : ""}${r.complet ? "" : " (liste incomplète, précise ta recherche)"}` : "";
+      dessiner(q.length > 1);
+    } catch (e) {
+      if (moi === generation && n === demande) { infos.textContent = ""; grille.replaceChildren(el("li", {class: "vide"}, e.message)); }
+    }
+  }
+  function dessiner(enRecherche = recherche.value.trim().length > 1) {
+    grille.classList.toggle("liste", mode === "liste");
+    const l = mode === "liste" ? "Afficher en grille" : "Afficher en liste";
+    vue.replaceChildren(icone(mode === "liste" ? "grille" : "liste"));
+    vue.setAttribute("aria-label", l); vue.title = l;
+    zone.querySelector(".vide")?.remove();
+    grille.replaceChildren(...elements.map(e => {
+      const detail = enRecherche ? e.chemin.split("/").slice(0, -1).join("/") || "Fichiers" : e.disque ? (e.present ? "Stockage" : "Non branché") : e.genre === "dossier" ? jour(e.modifie) : `${taille(e.taille)} · ${jour(e.modifie)}`;
+      const dedans = [apercu(e), el("span", {class: "infos"}, el("span", {class: "nom", title: e.nom}, e.nom), el("span", {class: "doux num"}, detail))];
+      return el("li", {class: "element", draggable: e.disque ? null : "true", "data-element": e.disque ? null : e.chemin, "data-nom": e.nom, "data-depot": e.genre === "dossier" ? e.chemin : null},
+        e.genre === "dossier" ? el("a", {class: "ouvrir", href: lien(e.chemin)}, dedans) : el("button", {type: "button", class: "ouvrir", onclick: () => ouvrir(e)}, dedans),
+        !e.disque && boutonIcone("points", `Actions pour ${e.nom}`, () => menu(e), "plus"));
+    }));
+    if (!elements.length) zone.append(el("p", {class: "vide"}, enRecherche ? "Aucun fichier ne porte ce nom." : "Ce dossier est vide. Glisse des fichiers ou des dossiers ici."));
+  }
+
+  const jeter = essayer(async e => {
+    const {id} = await api("jeter", {chemin: e.chemin});
+    if (moi === generation) charger();
+    message(`« ${e.nom} » est dans la corbeille.`, essayer(async () => { await api("restaurer", {id}); if (moi === generation) charger(); }), "Annuler");
+  });
+  function menu(e) {
+    const fermer = f => () => { d.close(); f(); };
+    const d = dialogue(e.nom, [el("h2", {}, e.nom), el("div", {class: "menu"},
+      e.genre !== "dossier" && el("a", {class: "bt", href: urlFichier(e.chemin, true), download: e.nom, onclick: () => d.close()}, icone("telecharger"), "Télécharger"),
+      el("button", {class: "bt", onclick: fermer(() => formulaire("Renommer", [{nom: "nom", libelle: "Nouveau nom", valeur: e.nom, dossier: e.genre === "dossier"}], "Renommer", async nom => { await api("renommer", {chemin: e.chemin, nom}); charger(); }))}, icone("crayon"), "Renommer"),
+      el("button", {class: "bt danger", onclick: fermer(() => jeter(e))}, icone("corbeille"), "Mettre à la corbeille"))]);
+  }
+
+  function ouvrir(e) {
+    const voir = x => ["image", "video", "son", "pdf"].includes(x.genre);
+    if (!voir(e)) return menu(e);
+    const visibles = elements.filter(voir);
+    let i = visibles.indexOf(e);
+    const nom = el("p"), scene = el("div", {class: "scene"}), dl = el("a", {class: "bt", "aria-label": "Télécharger", title: "Télécharger"}, icone("telecharger"));
+    function montrer(pas) {
+      i = (i + pas + visibles.length) % visibles.length;
+      const x = visibles[i], url = urlFichier(x.chemin);
+      nom.textContent = x.nom;
+      dl.href = urlFichier(x.chemin, true);
+      const rate = () => scene.replaceChildren(el("p", {class: "vide"}, "Aperçu impossible ici. Télécharge le fichier pour l'ouvrir."));
+      scene.replaceChildren(
+        x.genre === "image" ? el("img", {src: urlMini(x, true), alt: x.nom, onerror() { if (/\.(jpe?g|png|gif|webp)$/i.test(x.nom) && !this.dataset.brut) { this.dataset.brut = 1; this.src = url; } else rate(); }}) :
+        x.genre === "video" ? el("video", {src: url, controls: true, autoplay: true, playsinline: true, onerror: rate}) :
+        x.genre === "son" ? el("audio", {src: url, controls: true, autoplay: true, onerror: rate}) : el("iframe", {src: url, title: x.nom}));
+    }
+    const d = dialogue(e.nom, [el("header", {}, nom, visibles.length > 1 && [boutonIcone("gauche", "Précédent", () => montrer(-1)), boutonIcone("droite", "Suivant", () => montrer(1))], dl, boutonIcone("croix", "Fermer", () => d.close())), scene], "vue");
+    d.addEventListener("keydown", k => {
+      if (["VIDEO", "AUDIO"].includes(k.target.tagName) || visibles.length < 2) return;
+      if (k.key === "ArrowLeft") montrer(-1);
+      if (k.key === "ArrowRight") montrer(1);
+    });
+    let x0 = null;
+    scene.addEventListener("touchstart", t => { x0 = t.touches.length === 1 ? t.touches[0].clientX : null; }, {passive: true});
+    scene.addEventListener("touchend", t => {
+      if (x0 == null || visibles.length < 2 || visibles[i].genre !== "image") return;
+      const dx = t.changedTouches[0].clientX - x0;
+      if (Math.abs(dx) > 60) montrer(dx > 0 ? -1 : 1);
+    });
+    montrer(0);
+  }
+
+  charger();
+}
+
+// ---------- corbeille
+
+async function corbeille() {
+  arreterSuivi();
+  const moi = generation, liste = el("ul", {class: "grille liste"}), vide = el("p", {class: "vide", hidden: true}, "La corbeille est vide.");
+  let nombre = 0;
+  const vider = el("button", {type: "button", class: "bt cadre danger", hidden: true, onclick() {
+    const d = dialogue("Vider la corbeille", [el("h2", {}, "Vider la corbeille ?"), el("p", {}, `${nombre} élément${nombre > 1 ? "s seront supprimés" : " sera supprimé"} définitivement, sans récupération possible.`),
+      el("div", {class: "actions"}, el("button", {class: "bt", onclick: () => d.close()}, "Annuler"), el("button", {class: "bt plein", onclick: essayer(async () => { d.close(); await api("vider", {}); charger(); })}, "Supprimer définitivement"))]);
+  }}, "Vider la corbeille");
+  cadre("corbeille", [el("div", {class: "outils"}, el("div", {class: "fil"}, el("b", {}, "Corbeille")), vider), liste, vide]);
+  const charger = essayer(async () => {
+    const {elements} = await api("corbeille");
+    if (moi !== generation) return;
+    nombre = elements.length;
+    vider.hidden = !nombre;
+    vide.hidden = !!nombre;
+    liste.replaceChildren(...elements.map(e => el("li", {class: "element"}, el("div", {class: "ouvrir"}, apercu(e),
+      el("span", {class: "infos"}, el("span", {class: "nom"}, e.nom), el("span", {class: "doux"}, `${e.chemin.split("/").slice(0, -1).join("/") || "Fichiers"} · jeté le ${jour(e.date)}`)),
+      bouton("retour", "Restaurer", essayer(async () => { const r = await api("restaurer", {id: e.id}); message(`Restauré : ${r.chemin}`); charger(); }))))));
+  });
+  charger();
+}
+
+// ---------- navigation
+
+function router() {
+  document.querySelectorAll("dialog").forEach(d => d.close());
+  const h = location.hash;
+  scrollTo(0, 0);
+  if (h.startsWith("#/fichiers")) fichiers(h.slice(11).split("/").map(decodeURIComponent).join("/"));
+  else if (h === "#/corbeille") corbeille();
+  else accueil();
+}
+addEventListener("hashchange", router);
+router();
