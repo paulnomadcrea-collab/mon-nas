@@ -1,7 +1,8 @@
 {
- "version": "2.3",
+ "version": "2.4",
  "notes": [
-  "Notifications sur l'écran verrouillé : disque débranché, coupure de courant, connexion inhabituelle",
-  "Liens de partage protégés par un mot de passe et une date de fin, désactivés par défaut"
+  "État de la connexion : Wi-Fi ou Ethernet, Internet, accès à distance, dernières coupures",
+  "Alerte quand le NAS est hors ligne, puis quand il revient",
+  "Prévient avant l'expiration de l'accès Tailscale"
  ]
 }

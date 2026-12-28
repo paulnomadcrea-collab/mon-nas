@@ -6,6 +6,7 @@ Python standard uniquement (3.7 ou plus récent), aucune dépendance.
     python3 serveur.py                démarrer le serveur
 """
 import base64
+import calendar
 import errno
 import getpass
 import hashlib
@@ -34,7 +35,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.3"
+VERSION = "2.4"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -159,6 +160,24 @@ def lire_reseau(netstat, interface):
             except ValueError:
                 return None
     return None
+
+
+def lire_ports(sortie):
+    """{"en0": "Wi-Fi", "en5": "USB 10/100/1000 LAN"} d'après networksetup."""
+    return {d: p for p, d in re.findall(r"Hardware Port: (.+)\nDevice: (\S+)", sortie)}
+
+
+def lire_wifi(airport):
+    """(débit en Mbit/s, qualité du signal)"""
+    debit, rssi = (re.search(r"%s: (-?\d+)" % c, airport) for c in ("lastTxRate", "agrCtlRSSI"))
+    force = int(rssi.group(1)) if rssi else 0
+    qualite = None if force >= 0 else "bon" if force >= -62 else "moyen" if force >= -73 else "faible"
+    return int(debit.group(1)) if debit and int(debit.group(1)) > 0 else None, qualite
+
+
+def lire_ethernet(ifconfig):
+    m = re.search(r"media: .*?\((\d+)(G?)base", ifconfig, re.I)
+    return int(m.group(1)) * (1000 if m.group(2) else 1) if m else None
 
 
 def lire_batterie(pmset):
@@ -1265,7 +1284,7 @@ class Veille:
 
     def constater(self):
         """{clé: (genre, titre, texte, urgent, message de fin)}"""
-        l = {}
+        l = connexion.problemes() if connexion else {}
         for nom, dossier in stockages():
             if present(dossier):
                 self.ejectes.discard(nom)
@@ -1341,6 +1360,180 @@ class Veille:
                     print("Envoi impossible :", e, file=sys.stderr, flush=True)
                 if not self.reveil.wait(max(0, fin - time.time())):
                     break
+
+
+# ---------------------------------------------------------------- connexion du NAS
+
+AIRPORT = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport"
+SONDES = [s.rsplit(":", 1) for s in (os.environ.get("MON_NAS_SONDES") or "captive.apple.com:443 one.one.one.one:443").split()]
+TEMOIN = re.compile(r"^https://hc-ping\.com/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
+def heure(t):
+    meme_jour = time.strftime("%Y%j", time.localtime(t)) == time.strftime("%Y%j")
+    return time.strftime("%H:%M" if meme_jour else "%d/%m à %H:%M", time.localtime(t))
+
+
+def duree_lisible(s):
+    minutes = max(1, round(s / 60))
+    if minutes < 60:
+        return "%d min" % minutes
+    if minutes < 2880:
+        return "%d h %02d" % divmod(minutes, 60)
+    return "%d jours" % round(minutes / 1440)
+
+
+class Connexion:
+    """Relève l'état du réseau chaque minute, retient les coupures et signale au témoin extérieur que tout va bien."""
+
+    def __init__(self, pas=60):
+        self.pas = pas
+        self.etat = {}
+        self.coupures = lire_json("coupures.json", [])
+        self.pouls = lire_json("pouls.json", 0)
+        self.rates = {"internet": 0, "tailscale": 0}
+        self.debut_panne = None
+        self.temoin_envoi = 0
+        self.temoin_ok = None
+        self.temoin_message = None
+        threading.Thread(target=self.boucle, daemon=True).start()
+
+    def noter(self, debut, fin, cause):
+        self.coupures = ([{"debut": int(debut), "fin": int(fin), "cause": cause}] + self.coupures)[:20]
+        ecrire_json("coupures.json", self.coupures)
+
+    def battre(self):
+        """Un trou dans les relevés trahit une veille, un arrêt ou une coupure de courant."""
+        maintenant, avant = time.time(), self.pouls
+        self.pouls = maintenant
+        ecrire_json("pouls.json", int(maintenant))
+        if not avant or maintenant - avant < self.pas * 5:
+            return
+        m = re.search(r"sec = (\d+)", texte("sysctl", "-n", "kern.boottime"))
+        redemarre = bool(m) and int(m.group(1)) > avant
+        self.debut_panne = None
+        self.noter(avant, maintenant, "arret" if redemarre else "veille")
+        veille.annoncer("alertes", "Le NAS est de nouveau en ligne", "%s de %s à %s (%s)." % (
+            "Il était éteint" if redemarre else "Il était en veille ou arrêté", heure(avant), heure(maintenant),
+            duree_lisible(maintenant - avant)), "retour")
+
+    def internet(self):
+        for hote, port in SONDES:
+            try:
+                socket.create_connection((hote, int(port)), 5).close()
+                return True
+            except OSError:
+                continue
+        return False
+
+    def tailscale(self):
+        if not os.path.exists(TAILSCALE):
+            return None
+        _, sortie = tailscale("status", "--json", delai=15)
+        try:
+            v = json.loads(sortie[sortie.index("{"):])
+            moi, etat = v.get("Self") or {}, v.get("BackendState")
+        except (ValueError, AttributeError):
+            return {"ok": False, "raison": "Tailscale est fermé sur le MacBook."}
+        raison = {"NeedsLogin": "Tailscale est déconnecté de ton compte.", "Stopped": "Tailscale est désactivé sur le "
+                  "MacBook.", "NeedsMachineAuth": "Ce MacBook attend d'être approuvé dans Tailscale."}.get(etat)
+        if not raison and (etat not in (None, "Running") or moi.get("Online") is False):
+            raison = "Tailscale n'arrive pas à se connecter."
+        expire = None
+        try:
+            expire = calendar.timegm(time.strptime(str(moi.get("KeyExpiry"))[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            pass
+        return {"ok": not raison, "raison": raison, "expire": expire}
+
+    def relever(self):
+        m = re.search(r"interface: (\S+)", texte("route", "-n", "get", "default"))
+        carte, e = m.group(1) if m else None, {"type": None, "debit": None, "signal": None, "ip": None}
+        if carte:
+            port = lire_ports(texte("networksetup", "-listallhardwareports")).get(carte, "")
+            sans_fil = "Wi-Fi" in port or "AirPort" in port
+            e["type"] = "Wi-Fi" if sans_fil else "Ethernet"
+            if sans_fil:
+                e["debit"], e["signal"] = lire_wifi(texte(AIRPORT, "-I"))
+            else:
+                e["debit"] = lire_ethernet(texte("ifconfig", carte))
+            e["ip"] = texte("ipconfig", "getifaddr", carte).strip() or None
+        en_ligne, ts = self.internet(), self.tailscale()
+        self.rates["internet"] = 0 if en_ligne else self.rates["internet"] + 1
+        self.rates["tailscale"] = self.rates["tailscale"] + 1 if en_ligne and ts and not ts["ok"] else 0
+        # deux relevés d'affilée avant de parler de coupure
+        e["internet"] = en_ligne or self.rates["internet"] < 2
+        if ts and not ts["ok"] and self.rates["tailscale"] < 2 and en_ligne:
+            ts = dict(ts, ok=True, raison=None)
+        e["tailscale"] = ts
+        e["releve"] = int(time.time())
+        self.suivre_panne(en_ligne)
+        self.etat = e
+
+    def suivre_panne(self, en_ligne):
+        if not en_ligne:
+            self.debut_panne = self.debut_panne or time.time()
+        elif self.debut_panne:
+            debut, self.debut_panne = self.debut_panne, None
+            duree = time.time() - debut
+            if duree >= self.pas * 1.5:
+                self.noter(debut, time.time(), "internet")
+            if duree >= self.pas * 5:
+                veille.annoncer("alertes", "Internet est revenu", "Le NAS était coupé d'Internet de %s à %s (%s)." % (
+                    heure(debut), heure(time.time()), duree_lisible(duree)), "internet")
+
+    def problemes(self):
+        e, l = self.etat, {}
+        ts = e.get("tailscale")
+        if ts and not ts["ok"] and e["internet"]:
+            l["tailscale"] = ("alertes", "Le NAS n'est plus joignable à distance", ts["raison"] + " Ouvre-le sur l'ancien "
+                              "MacBook.", True, "Tailscale est reconnecté, le NAS est de nouveau joignable.")
+        if ts and ts["expire"] and ts["expire"] - time.time() < 14 * 86400:
+            jours = max(0, int((ts["expire"] - time.time()) // 86400))
+            l["cle"] = ("alertes", "Accès à distance bientôt coupé", "La clé Tailscale du NAS expire dans %d jour%s. Désactive "
+                        "son expiration dans la console Tailscale." % (jours, "s" if jours > 1 else ""), True, None)
+        return l
+
+    # --- témoin extérieur : c'est son silence qui déclenche l'alerte
+
+    def appeler(self, url, fin=""):
+        return commande("curl", "-q", "-sS", "--proto", "=https", "--tlsv1.2", "--max-time", "15", "-o", "/dev/null",
+                        "-w", "%{http_code}", "--url", url + fin, delai=20).strip() == b"200"
+
+    def temoigner(self):
+        url = config().get("temoin")
+        if not url or not self.etat.get("internet"):
+            return
+        ts = self.etat.get("tailscale")
+        message = "" if not ts or ts["ok"] else "/fail"
+        if message == self.temoin_message and time.time() - self.temoin_envoi < self.pas * 4.5:
+            return
+        self.temoin_ok = self.appeler(url, message)
+        self.temoin_envoi = time.time()
+        self.temoin_message = message if self.temoin_ok else None
+
+    def regler_temoin(self, url):
+        url = str(url).strip()
+        if url:
+            if not TEMOIN.match(url):
+                raise Erreur(400, "Cette adresse n'est pas la bonne. Elle ressemble à https://hc-ping.com/ suivi d'un long code.")
+            if not self.appeler(url):
+                raise Erreur(502, "Healthchecks ne reconnaît pas cette adresse, ou le NAS n'arrive pas à le joindre.")
+            self.temoin_ok, self.temoin_envoi, self.temoin_message = True, time.time(), ""
+        modifier_config(temoin=url)
+
+    def fiche(self):
+        return dict(self.etat, coupures=self.coupures[:10], https=bool(config().get("prive")),
+                    temoin=bool(config().get("temoin")), temoin_ok=self.temoin_ok) if self.etat else None
+
+    def boucle(self):
+        while True:
+            for etape in (self.battre, self.relever, self.temoigner):
+                try:
+                    etape()
+                except Exception as e:
+                    print("Connexion :", type(e).__name__, e, file=sys.stderr, flush=True)
+            time.sleep(self.pas)
 
 
 # ---------------------------------------------------------------- liens de partage
@@ -1845,6 +2038,10 @@ class Requete(BaseHTTPRequestHandler):
         partages.supprimer(q["id"])
         self.json(partages.etat())
 
+    def regler_temoin(self, q):
+        connexion.regler_temoin(q["url"])
+        self.json(connexion.fiche() or {})
+
     def push_abonner(self, q):
         push.abonner(q["abonnement"], q.get("genres") or [], empreinte(self.jeton()))
         self.json({"ok": True})
@@ -1917,6 +2114,7 @@ class Requete(BaseHTTPRequestHandler):
         v["version"] = VERSION
         v["precedente"] = version_de(PRECEDENT)
         v["maj"] = nouveautes.annonce
+        v["connexion"] = connexion.fiche()
         v["partages"] = len([l for l in partages.liens if partages.valable(l)])
         self.json(v)
 
@@ -2115,6 +2313,7 @@ ROUTES = {
     ("POST", "/api/dossier"): Requete.creer_dossier,
     ("POST", "/api/renommer"): Requete.renommer,
     ("GET", "/api/place"): lambda s, q: s.json({"libre": place(situer(q.get("dossier", ""))[1])}),
+    ("POST", "/api/temoin"): Requete.regler_temoin,
     ("GET", "/api/partages"): lambda s, q: s.json(partages.etat()),
     ("POST", "/api/partages/activer"): Requete.activer_partages,
     ("POST", "/api/partages/creer"): lambda s, q: s.json(partages.creer(q["chemin"], q["jours"])),
@@ -2244,7 +2443,10 @@ if __name__ == "__main__":
         if not config().get("racine"):
             sys.exit("Lance d'abord : python3 serveur.py --configurer")
         sessions, push, mesures, nouveautes = Sessions(), Push(), Mesures(), Nouveautes()
-        veille = Veille(*[float(v) for v in os.environ.get("MON_NAS_VEILLE", "60 180").split()])
+        rythme = [float(v) for v in os.environ.get("MON_NAS_VEILLE", "60 180").split()]
+        connexion = None
+        veille = Veille(*rythme)
+        connexion = Connexion(rythme[0])
         partages = Partages()
         threading.Thread(target=nettoyer_cache, daemon=True).start()
         threading.Thread(target=verifier_acces, daemon=True).start()

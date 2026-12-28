@@ -289,6 +289,10 @@ const centre = (() => {
   // Chaque alerte a une clé stable : fermée, elle ne revient que si le problème disparaît puis se reproduit.
   function analyser(e) {
     const l = [], b = e.batterie, ajoute = (cle, texte) => l.push({cle, genre: "alerte", texte});
+    const x = e.connexion, ts = x && x.tailscale;
+    if (x && !x.internet) ajoute("internet", "Le NAS n'a plus accès à Internet. Vérifie la box.");
+    if (ts && !ts.ok && x.internet) ajoute("tailscale", `Le NAS n'est plus joignable à distance. ${ts.raison} Ouvre-le sur l'ancien MacBook.`);
+    if (ts && ts.expire && ts.expire - e.heure < 14 * 86400) ajoute("cle", `La clé Tailscale du NAS expire le ${jour(ts.expire)}. Désactive son expiration dans la console Tailscale, sinon tu perdras l'accès à distance.`);
     for (const n of e.absents || []) ajoute("absent:" + n, `« ${n} » n'est pas branché. Vérifie son câble et son alimentation.`);
     if (b && !b.secteur) ajoute("secteur", "Le MacBook n'est plus sur secteur : il s'éteindra quand la batterie sera vide.");
     if (b && b.sante && b.sante.etat && !["Good", "Normal"].includes(b.sante.etat))
@@ -384,7 +388,7 @@ const centre = (() => {
   }
   changer();
   return {bouton: () => cloche, oublier, maj, couper, noter, relever, ouvrir, suivre: f => { abonne = f; },
-    visibles: () => liste().filter(a => !masquees.has(a.cle)), toutes: liste, carte: a => carteNotif(a, a.genre !== "disque")};
+    etat: () => etat, visibles: () => liste().filter(a => !masquees.has(a.cle)), toutes: liste, carte: a => carteNotif(a, a.genre !== "disque")};
 })();
 
 // ---------- tableau de bord
@@ -393,12 +397,13 @@ let minuteur = null, generation = 0;
 const historique = [];
 function arreterSuivi() { vueActuelle = null; clearTimeout(minuteur); minuteur = null; generation++; }
 
-function carte(ico, titre, {action, classe = ""} = {}) {
+function carte(ico, titre, {action, ouvrir, classe = ""} = {}) {
   const sous = el("p", {class: "sous num"}, "\u00a0"), valeur = el("span", {class: "valeur num"}, "–"), unite = el("span", {class: "unite"});
   const dessin = el("div", {class: "dessin", "aria-hidden": "true"});
   return {
     noeud: el("section", {class: "carte " + classe},
-      el("div", {class: "haut"}, el("span", {class: "pastille"}, icone(ico)), action && el("a", {class: "aller", href: action[1], "aria-label": action[0], title: action[0]}, icone("fleche"))),
+      el("div", {class: "haut"}, el("span", {class: "pastille"}, icone(ico)), action && el("a", {class: "aller", href: action[1], "aria-label": action[0], title: action[0]}, icone("fleche")),
+        ouvrir && el("button", {type: "button", class: "aller", onclick: ouvrir[1], "aria-label": ouvrir[0], title: ouvrir[0]}, icone("fleche"))),
       el("h2", {}, titre), sous, el("div", {class: "bas"}, el("p", {}, valeur, unite), dessin)),
     maj(v, u, s, ...d) { valeur.textContent = v; unite.textContent = u; sous.textContent = s || "\u00a0"; dessin.replaceChildren(...d); },
   };
@@ -418,7 +423,7 @@ function accueil() {
   const titre = el("h1", {}, "Mon NAS"), date = el("p", {class: "doux"}), avis = el("div", {class: "avis"});
   const repere = el("p", {class: "repere"});
   const espace = carte("disque", "Espace libre", {classe: "degrade", action: ["Ouvrir les fichiers", "#/fichiers"]});
-  const cpu = carte("cpu", "Processeur"), ram = carte("ram", "Mémoire"), reseau = carte("reseau", "Réseau"), batterie = carte("batterie", "Batterie");
+  const cpu = carte("cpu", "Processeur"), ram = carte("ram", "Mémoire"), reseau = carte("reseau", "Réseau", {ouvrir: ["Voir la connexion du NAS", () => voirConnexion()]}), batterie = carte("batterie", "Batterie");
   const finder = carte("finder", "Partage Finder", {action: ["Ouvrir dans le Finder", `smb://${location.hostname}`]});
   const groupes = el("div", {class: "groupes"}), racc = el("div", {class: "raccourcis"});
   let gestion = false, liste = [], blocs = [], dernier = null;
@@ -445,7 +450,7 @@ function accueil() {
     }
     const [rv, ru] = decoupe(taille(e.reseau ? e.reseau.recu : 0));
     const max = Math.max(1e5, ...historique.flatMap(h => [h.recu, h.envoye]));
-    reseau.maj(rv, ru + "/s reçus", `Envoi ${taille(e.reseau ? e.reseau.envoye : 0)}/s`, trace([historique.map(h => h.envoye), historique.map(h => h.recu)], max, ["pale", "fort"]));
+    reseau.maj(rv, ru + "/s reçus", etatReseau(e), trace([historique.map(h => h.envoye), historique.map(h => h.recu)], max, ["pale", "fort"]));
     const b = e.batterie;
     if (b) {
       const niveau = el("i");
@@ -660,6 +665,65 @@ function mettreAJour(etat) {
     }
     occupe = false;
   }
+}
+
+// ---------- connexion du NAS
+
+const debitLien = m => !m ? "" : m >= 1000 ? `${(m / 1000).toLocaleString("fr-FR", {maximumFractionDigits: 1})} Gbit/s` : `${m} Mbit/s`;
+function etatReseau(e) {
+  const x = e.connexion;
+  if (!x) return `Envoi ${taille(e.reseau ? e.reseau.envoye : 0)}/s`;
+  if (!x.type) return "Aucun réseau";
+  if (!x.internet) return `${x.type}, sans Internet`;
+  if (x.tailscale && !x.tailscale.ok) return `${x.type}, Tailscale coupé`;
+  return [x.type, x.signal ? `signal ${x.signal}` : debitLien(x.debit)].filter(Boolean).join(", ");
+}
+const CAUSES = {arret: "NAS éteint", veille: "NAS en veille ou arrêté", internet: "Internet coupé"};
+
+function voirConnexion() {
+  const corps = el("div"), erreur = el("p", {class: "erreur", role: "alert"});
+  const d = dialogue("Connexion du NAS", corps, "large");
+  let vu = "", reglage = false;
+  const ligne = (ok, nom, detail, ...suite) => el("li", {}, el("span", {class: "temoin " + (ok === null ? "" : ok ? "bon" : "mauvais")}), el("div", {class: "texte"}, el("b", {}, nom), el("p", {class: "sous num"}, detail)), suite.length ? el("div", {class: "boutons"}, suite) : null);
+  const lancer = async (b, f) => { b.disabled = true; erreur.textContent = ""; try { await f(); } catch (e) { erreur.textContent = e.message; } b.disabled = false; };
+
+  function dessiner() {
+    const e = centre.etat();
+    if (reglage || !d.isConnected) return;
+    const x = e && e.connexion;
+    if (!x) { corps.replaceChildren(el("h2", {}, "Connexion du NAS"), el("p", {class: "vide"}, "Premier relevé en cours…")); return; }
+    const cle = JSON.stringify([x.type, x.debit, x.signal, x.ip, x.internet, x.tailscale, x.https, x.temoin, x.temoin_ok, x.coupures]);
+    if (cle === vu) return;
+    vu = cle;
+    const ts = x.tailscale;
+    corps.replaceChildren(el("h2", {}, "Connexion du NAS"), el("ul", {class: "lignes-disques"},
+      ligne(!!x.type && x.signal !== "faible", x.type || "Aucun réseau", [x.signal && `Signal ${x.signal}`, debitLien(x.debit), x.ip].filter(Boolean).join(", ") || "Vérifie le câble ou le Wi-Fi"),
+      ligne(x.internet, "Internet", x.internet ? "Connecté" : "Coupé. Vérifie la box."),
+      ligne(ts ? ts.ok : null, "Accès à distance", !ts ? "Tailscale n'est pas installé" : !ts.ok ? ts.raison : ts.expire ? `Tailscale connecté, clé valable jusqu'au ${jour(ts.expire)}` : "Tailscale connecté, sans expiration"),
+      ligne(x.https ? true : null, "Tableau de bord", x.https ? "Accès chiffré uniquement" : "Aussi accessible en http sur le réseau local"),
+      ligne(x.temoin ? x.temoin_ok !== false : null, "Alerte hors ligne", !x.temoin ? "Pas encore configurée" : x.temoin_ok === false ? "Healthchecks ne répond pas" : "Active, avec Healthchecks", el("button", {type: "button", class: "bt cadre", onclick: regler}, x.temoin ? "Modifier" : "Configurer"))),
+    el("h3", {}, "Dernières coupures"),
+    x.coupures.length ? el("ul", {class: "coupures"}, x.coupures.map(c => el("li", {}, el("span", {}, CAUSES[c.cause] || c.cause), el("span", {class: "sous num"}, `${new Date(c.debut * 1000).toLocaleString("fr-FR", {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"})}, pendant ${duree(Math.max(60, c.fin - c.debut))}`))))
+      : el("p", {class: "doux aide"}, "Aucune coupure relevée pour l'instant."),
+    el("div", {class: "actions"}, el("button", {type: "button", class: "bt plein", onclick: () => d.close()}, "Fermer")));
+  }
+  function regler() {
+    reglage = true;
+    erreur.textContent = "";
+    const actif = centre.etat().connexion.temoin;
+    const url = el("input", {class: "champ", type: "url", autocomplete: "off", autocapitalize: "none", spellcheck: "false", placeholder: "https://hc-ping.com/…", required: true});
+    const go = el("button", {class: "bt plein"}, "Activer l'alerte"), stop = el("button", {type: "button", class: "bt gauche danger", onclick: () => lancer(stop, () => garder(""))}, "Désactiver");
+    const garder = async v => { const x = await api("temoin", {url: v}); centre.etat().connexion = x; retour(); };
+    const retour = () => { reglage = false; vu = ""; dessiner(); };
+    corps.replaceChildren(el("form", {onsubmit(e) { e.preventDefault(); lancer(go, () => garder(url.value)); }}, el("h2", {}, "Alerte quand le NAS est hors ligne"),
+      el("p", {}, "Un NAS éteint ne peut pas te prévenir. Il envoie donc un signe de vie toutes les cinq minutes à Healthchecks, un service gratuit, qui t'écrit s'il ne reçoit plus rien."),
+      el("ol", {class: "notes"}, el("li", {}, "Crée un compte sur ", el("a", {class: "lien", href: "https://healthchecks.io", target: "_blank", rel: "noopener noreferrer"}, "healthchecks.io"), "."),
+        el("li", {}, "Ajoute une surveillance avec Period : 5 minutes et Grace Time : 10 minutes."), el("li", {}, "Copie son adresse, qui commence par https://hc-ping.com/, et colle-la ici.")),
+      el("label", {}, "Adresse de la surveillance", url), el("p", {class: "sous"}, "Ce service voit seulement que le NAS est en ligne et l'adresse Internet de ta box. Aucun fichier, aucun nom."), erreur,
+      el("div", {class: "actions"}, actif && stop, el("button", {type: "button", class: "bt", onclick: retour}, "Retour"), go)));
+  }
+  dessiner();
+  const minuterie = setInterval(() => { if (d.isConnected) dessiner(); else clearInterval(minuterie); }, 1000);
 }
 
 // ---------- gestion des disques

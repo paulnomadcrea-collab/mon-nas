@@ -307,3 +307,11 @@ dialog label.duree{margin:0;position:relative;cursor:pointer}
 .invisible{position:fixed;opacity:0;pointer-events:none}
 .liens-actifs{margin:-12px 0 30px}
 @media(max-width:560px){.durees{grid-template-columns:repeat(2,1fr)}}
+.temoin{width:12px;height:12px;border-radius:50%;flex:none;margin:0 6px;border:2px solid #a9a9b4}
+.temoin.bon{background:#2f7f7a;border-color:#2f7f7a}
+.temoin.mauvais{background:var(--alerte);border-color:var(--alerte);border-radius:3px}
+.coupures{list-style:none;margin:10px 0 0;padding:0;max-height:26vh;overflow:auto}
+.coupures li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 16px;padding:10px 2px;border-top:1px solid var(--trait)}
+.coupures li:first-child{border-top:0}
+ol.notes{max-height:none}
+button.aller{cursor:pointer}
