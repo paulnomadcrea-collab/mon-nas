@@ -21,6 +21,7 @@ const TRACES = {
   finder: "M4 5h16v11H4zM9 20h6M12 16v4", sortie: "M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M10 8l-4 4 4 4M6 12h9",
   cpu: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4", ram: "M3 8h18v8H3zM7 16v3M12 16v3M17 16v3M8 11v2M12 11v2M16 11v2",
   reseau: "M4 9a12 12 0 0 1 16 0M7 12.5a8 8 0 0 1 10 0M10 16a3.5 3.5 0 0 1 4 0M12 19v.01", batterie: "M3 8h15v8H3zM21 11v2M6 11v2M9 11v2M12 11v2",
+  cloche: "M6 16v-5a6 6 0 0 1 12 0v5l2 2H4zM10 21h4",
   fleche: "M8 16l8-8M9 8h7v7", dossier: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   plus: "M12 5v14M5 12h14", croix: "M6 6l12 12M18 6L6 18", points: "M12 5v.01M12 12v.01M12 19v.01",
   envoi: "M12 16V5M7 10l5-5 5 5M5 19h14", grille: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
@@ -71,14 +72,27 @@ const urlFichier = (c, dl) => `/api/fichier?chemin=${encodeURIComponent(c)}${dl 
 const urlMini = (e, grand) => `/api/miniature?chemin=${encodeURIComponent(e.chemin)}&m=${e.modifie}${grand ? "&grand=1" : ""}`;
 const lien = c => "#/fichiers/" + c.split("/").map(encodeURIComponent).join("/");
 
-function message(texte, action, libelle) {
+function message(texte, action, libelle, duree) {
   if (!texte) return;
   const m = el("div", {class: "message"}, el("span", {}, texte),
-    action && el("button", {class: "bt", onclick() { m.remove(); action(); }}, libelle));
+    action && el("button", {type: "button", class: "bt", onclick() { m.remove(); action(); }}, libelle),
+    boutonIcone("croix", "Fermer ce message", () => m.remove(), "fermer"));
   document.getElementById("messages").append(m);
-  setTimeout(() => m.remove(), action ? 9000 : 5000);
+  setTimeout(() => m.remove(), duree || (action ? 9000 : 5000));
+  return m;
 }
-const essayer = f => async (...a) => { try { await f(...a); } catch (e) { message(e.message); } };
+const surMobile = () => matchMedia("(max-width:760px)").matches;
+
+// Une action a échoué. Le détail va dans les notifications ; sur mobile, seul un rappel court s'affiche.
+let rappel = null;
+function signaler(texte) {
+  if (!texte) return;
+  centre.noter(texte);
+  if (!surMobile()) { message(texte, null, null, 8000); return; }
+  if (rappel) rappel.remove();
+  rappel = message("Action non terminée", () => centre.ouvrir(), "Détails", 4000);
+}
+const essayer = f => async (...a) => { try { await f(...a); } catch (e) { signaler(e.message); } };
 
 function dialogue(titre, contenu, classe = "") {
   const d = el("dialog", {class: classe, "aria-label": titre}, contenu);
@@ -128,9 +142,121 @@ function cadre(vue, contenu) {
       el("a", {class: "marque", href: "#/", "aria-label": "Mon NAS, accueil"}, el("img", {src: "/icone.png", alt: ""}), el("span", {}, "Mon NAS")),
       el("nav", {class: "onglets", "aria-label": "Navigation"},
         onglet("accueil", "#/", "grille", "Tableau de bord"), onglet("fichiers", "#/fichiers", "dossiers", "Fichiers"), onglet("corbeille", "#/corbeille", "corbeille", "Corbeille")),
-      boutonIcone("sortie", "Se déconnecter", essayer(async () => { await api("deconnexion", {}); pageConnexion(); }), "rond")),
+      el("div", {class: "a-droite"}, centre.bouton(), boutonIcone("sortie", "Se déconnecter", essayer(async () => { await api("deconnexion", {}); centre.oublier(); pageConnexion(); }), "rond"))),
     el("main", {class: vue}, contenu));
+  if (vue !== "accueil") centre.relever();
 }
+
+// ---------- notifications
+
+const centre = (() => {
+  const lireListe = k => { try { const v = JSON.parse(memo.lire(k, "[]")); return Array.isArray(v) ? v : []; } catch { return []; } };
+  const garder = (k, v) => memo.ecrire(k, JSON.stringify(v));
+  let actives = [], journal = lireListe("notif-journal"), vues = new Set(lireListe("notif-vues")), masquees = new Set(lireListe("notif-masquees"));
+  let etat = null, panneau = null, dessinee = "", panne = false, releve = 0, abonne = () => {};
+  const compteur = el("span", {class: "compteur num", hidden: true});
+  const cloche = el("button", {type: "button", class: "bt rond cloche", onclick: () => ouvrir()}, icone("cloche"), compteur);
+
+  // Chaque alerte a une clé stable : fermée, elle ne revient que si le problème disparaît puis se reproduit.
+  function analyser(e) {
+    const l = [], b = e.batterie, ajoute = (cle, texte) => l.push({cle, genre: "alerte", texte});
+    for (const n of e.absents || []) ajoute("absent:" + n, `« ${n} » n'est pas branché. Vérifie son câble et son alimentation.`);
+    if (b && !b.secteur) ajoute("secteur", "Le MacBook n'est plus sur secteur : il s'éteindra quand la batterie sera vide.");
+    if (b && b.sante && b.sante.etat && !["Good", "Normal"].includes(b.sante.etat))
+      ajoute("batterie", "macOS signale une batterie à faire contrôler. Si le trackpad se soulève ou si le châssis se déforme, débranche le Mac et ne l'utilise plus.");
+    for (const d of e.disques || []) {
+      if (d.smart === "Failing") ajoute("smart:" + d.nom, `Le disque « ${d.nom} » annonce une panne (SMART). Copie tes fichiers ailleurs dès maintenant.`);
+      if (d.utilise / d.total > .92) ajoute("plein:" + d.nom, `Le disque « ${d.nom} » est presque plein.`);
+    }
+    if (e.maj) l.unshift({cle: "maj:" + e.maj.version, genre: "maj", version: e.maj.version});
+    for (const n of e.nouveaux || []) l.unshift({cle: "nouveau:" + n, genre: "disque", nom: n});
+    return l;
+  }
+  function changer() {
+    if (etat && !panne) {  // sans relevé récent, on ne sait pas ce qui est réglé
+      const cles = new Set(actives.map(a => a.cle));
+      vues = new Set([...vues].filter(c => cles.has(c)));
+      masquees = new Set([...masquees].filter(c => cles.has(c)));
+      garder("notif-vues", [...vues]);
+      garder("notif-masquees", [...masquees]);
+    }
+    const n = liste().filter(a => !vues.has(a.cle)).length + journal.filter(j => !j.vu).length;
+    compteur.textContent = n > 9 ? "9+" : n;
+    compteur.hidden = !n;
+    const nom = n ? `Notifications, ${n} non lue${n > 1 ? "s" : ""}` : "Notifications";
+    cloche.setAttribute("aria-label", nom);
+    cloche.title = nom;
+    if (panneau) dessiner();
+    abonne();
+  }
+  const PANNE = {cle: "panne", genre: "alerte", texte: "Le NAS ne répond pas. Vérifie que le MacBook est allumé et que Tailscale est actif sur cet appareil. Nouvel essai automatique."};
+  const liste = () => panne ? [PANNE, ...actives] : actives;
+
+  function maj(e) { etat = e; panne = false; releve = Date.now(); actives = analyser(e); changer(); }
+  function couper() { if (!panne) { panne = true; vues.delete("panne"); masquees.delete("panne"); changer(); } }
+  function noter(texte) {
+    const j = journal[0];
+    if (j && j.texte === texte && Date.now() - j.t < 60000) { j.t = Date.now(); j.vu = !!panneau; }
+    else journal = [{t: Date.now(), texte, vu: !!panneau}, ...journal].slice(0, 30);
+    garder("notif-journal", journal);
+    changer();
+  }
+  function oublier() {  // rien ne reste sur un appareil dont on s'est déconnecté
+    actives = []; journal = []; etat = null; panne = false; releve = 0;
+    garder("notif-journal", journal);
+    changer();
+  }
+  function masquer(cle) { masquees.add(cle); vues.add(cle); changer(); }
+  async function relever() {  // hors du tableau de bord, un relevé par minute suffit
+    if (Date.now() - releve < 55000 || document.hidden || document.querySelector(".entree")) return;
+    releve = Date.now();
+    try { const e = await api("etat"); if (e.disques) maj(e); } catch { /* la page affichée signale déjà ses propres erreurs */ }
+  }
+  setInterval(relever, 60000);
+
+  // La même carte sert sur le tableau de bord et dans le panneau
+  function carteNotif(a, fermable) {
+    const fermer = fermable && boutonIcone("croix", "Fermer cette alerte", () => masquer(a.cle), "fermer");
+    if (a.genre === "alerte") return el("div", {class: "alerte", role: fermable ? "alert" : null}, icone("alerte"), el("p", {}, a.texte), fermer);
+    const quitter = () => { if (panneau) panneau.close(); };
+    if (a.genre === "maj") return el("div", {class: "nouveau"}, el("p", {}, el("b", {}, `Version ${a.version}`), " disponible pour Mon NAS."),
+      el("div", {}, el("button", {type: "button", class: "bt plein", onclick() { quitter(); mettreAJour(etat); }}, "Voir"), fermer));
+    return el("div", {class: "nouveau"}, el("p", {}, el("b", {}, a.nom), " est branché. L'ajouter au NAS ?"), el("div", {},
+      el("button", {type: "button", class: "bt plein", onclick: essayer(async () => { await api("disques/ajouter", {nom: a.nom}); quitter(); message(`« ${a.nom} » est sur le NAS.`); router(); })}, "Ajouter"),
+      el("button", {type: "button", class: "bt", onclick: essayer(async () => { await api("disques/ignorer", {nom: a.nom}); actives = actives.filter(x => x !== a); changer(); })}, "Ignorer")));
+  }
+  function quand(t) {
+    const d = new Date(t), h = d.toLocaleTimeString("fr-FR", {hour: "2-digit", minute: "2-digit"});
+    return d.toDateString() === new Date().toDateString() ? `Aujourd'hui, ${h}` : `${d.toLocaleDateString("fr-FR", {day: "numeric", month: "long"})}, ${h}`;
+  }
+  function dessiner() {
+    const l = liste(), cle = JSON.stringify([l, journal.map(j => j.t)]);
+    if (cle === dessinee) return;
+    dessinee = cle;
+    const effacer = n => { journal = n; garder("notif-journal", journal); changer(); };
+    panneau.querySelector(".contenu").replaceChildren(...[
+      !l.length && !journal.length && el("p", {class: "vide"}, "Rien à signaler."),
+      l.length && el("section", {}, el("h3", {}, "En ce moment"), l.map(a => carteNotif(a, false))),
+      journal.length && el("section", {}, el("div", {class: "entete-journal"}, el("h3", {}, "Messages passés"), el("button", {type: "button", class: "bt", onclick: () => effacer([])}, "Tout effacer")),
+        journal.map(j => el("div", {class: "passe"}, el("div", {}, el("p", {}, j.texte), el("p", {class: "sous num"}, quand(j.t))),
+          boutonIcone("croix", "Effacer ce message", () => effacer(journal.filter(x => x !== j)), "fermer")))),
+    ].filter(Boolean));
+  }
+  function ouvrir() {
+    if (panneau) return;
+    panneau = dialogue("Notifications", [el("header", {}, el("h2", {}, "Notifications"), boutonIcone("croix", "Fermer", () => panneau.close(), "fermer")), el("div", {class: "contenu"})], "centre");
+    dessinee = "";
+    dessiner();
+    for (const a of liste()) vues.add(a.cle);
+    journal.forEach(j => { j.vu = true; });
+    garder("notif-journal", journal);
+    changer();
+    panneau.addEventListener("close", () => { panneau = null; });
+  }
+  changer();
+  return {bouton: () => cloche, oublier, maj, couper, noter, relever, ouvrir, suivre: f => { abonne = f; },
+    visibles: () => liste().filter(a => !masquees.has(a.cle)), toutes: liste, carte: a => carteNotif(a, a.genre !== "disque")};
+})();
 
 // ---------- tableau de bord
 
@@ -203,27 +329,18 @@ function accueil() {
     version.textContent = `Mon NAS, version ${e.version}`;
     for (const g of blocs) g.maj(e);
 
-    const alertes = [];
-    for (const n of e.absents || []) alertes.push(`« ${n} » n'est pas branché. Vérifie son câble et son alimentation.`);
-    if (b && !b.secteur) alertes.push("Le MacBook n'est plus sur secteur : il s'éteindra quand la batterie sera vide.");
-    if (b && b.sante && b.sante.etat && !["Good", "Normal"].includes(b.sante.etat))
-      alertes.push("macOS signale une batterie à faire contrôler. Si le trackpad se soulève ou si le châssis se déforme, débranche le Mac et ne l'utilise plus.");
-    for (const d of e.disques || []) {
-      if (d.smart === "Failing") alertes.push(`Le disque « ${d.nom} » annonce une panne (SMART). Copie tes fichiers ailleurs dès maintenant.`);
-      if (d.utilise / d.total > .92) alertes.push(`Le disque « ${d.nom} » est presque plein.`);
-    }
-    titre.textContent = !alertes.length ? "Tout fonctionne" : alertes.length > 1 ? `${alertes.length} points à vérifier` : "Un point à vérifier";
-    const cle = JSON.stringify([alertes, e.nouveaux, e.maj && e.maj.version]);
-    if (cle !== avis.dataset.cle) {  // ne pas redessiner sous le doigt
-      avis.dataset.cle = cle;
-      const maj = e.maj && el("div", {class: "nouveau"}, el("p", {}, el("b", {}, `Version ${e.maj.version}`), " disponible pour Mon NAS."),
-        el("div", {}, el("button", {class: "bt plein", onclick: () => mettreAJour(dernier)}, "Voir")));
-      avis.replaceChildren(...(maj ? [maj] : []), ...(e.nouveaux || []).map(n => el("div", {class: "nouveau"}, el("p", {}, el("b", {}, n), " est branché. L'ajouter au NAS ?"),
-        el("div", {}, el("button", {class: "bt plein", onclick: essayer(async () => { await api("disques/ajouter", {nom: n}); message(`« ${n} » est sur le NAS.`); accueil(); })}, "Ajouter"),
-          el("button", {class: "bt", onclick: essayer(async () => { await api("disques/ignorer", {nom: n}); accueil(); })}, "Ignorer")))),
-      ...alertes.map(a => el("p", {role: "alert"}, icone("alerte"), el("span", {}, a))));
-    }
+    centre.maj(e);
   }
+
+  function dessinerAvis() {
+    const l = centre.visibles(), n = l.filter(a => a.genre === "alerte").length, cachees = centre.toutes().some(a => a.genre === "alerte") && !n;
+    if (dernier || n) titre.textContent = l.some(a => a.cle === "panne") ? "NAS injoignable" : n > 1 ? `${n} points à vérifier` : n ? "Un point à vérifier" : cachees ? "NAS en service" : "Tout fonctionne";
+    const cle = JSON.stringify(l);
+    if (cle === avis.dataset.cle) return;  // ne pas redessiner sous le doigt
+    avis.dataset.cle = cle;
+    avis.replaceChildren(...l.map(centre.carte));
+  }
+  centre.suivre(() => { if (moi === generation) dessinerAvis(); });
 
   // Un groupe par stockage : la carte du disque, puis ses dossiers
   function groupe(nom, href, rang, dossiers, vide) {
@@ -296,7 +413,7 @@ function accueil() {
     } catch (e) { if (e.message) groupes.replaceChildren(el("p", {class: "rien"}, e.message)); }
   })();
 
-  let panne = false;
+  let echecs = 0;
   (async function suivre() {
     horloge();
     let attente = 3000;
@@ -305,11 +422,10 @@ function accueil() {
         const e = await api("etat");
         if (moi !== generation) return;
         if (e.disques) afficher(e); else attente = 700;
-        panne = false;
+        echecs = 0;
       } catch (x) {
         if (moi !== generation) return;
-        if (!panne) { message(x.message); titre.textContent = "Le NAS ne répond pas"; }
-        panne = true;
+        if (++echecs === 3) centre.couper();  // un téléphone qui se réveille rate souvent le premier essai
       }
     }
     minuteur = setTimeout(suivre, attente);
@@ -505,8 +621,8 @@ async function envoyer(liste, dossier) {
   try {
     liste = await dejaPresents(liste, dossier);
     const besoin = liste.reduce((s, x) => s + x.f.size, 0), {libre} = await api("place?dossier=" + encodeURIComponent(dossier));
-    if (besoin > libre) return message(`Pas assez de place : il faut ${taille(besoin)}, il reste ${taille(libre)}.`);
-  } catch (e) { return message(e.message); }
+    if (besoin > libre) return signaler(`Pas assez de place : il faut ${taille(besoin)}, il reste ${taille(libre)}.`);
+  } catch (e) { return signaler(e.message); }
   const ignores = tous - liste.length;
   if (!liste.length) return message(tous > 1 ? "Ces fichiers sont déjà sur le NAS." : "Ce fichier est déjà sur le NAS.");
 
@@ -543,8 +659,8 @@ async function vider() {
   removeEventListener("beforeunload", retenir);
   enCours = null;
   e.noeud.remove();
-  for (const m of erreurs.slice(0, 3)) message(m);
-  if (erreurs.length > 3) message(`${erreurs.length - 3} autres fichiers n'ont pas pu être envoyés.`);
+  if (erreurs.length === 1) signaler(erreurs[0]);
+  else if (erreurs.length) signaler(`${erreurs.length} fichiers n'ont pas pu être envoyés. ${erreurs.slice(0, 5).join(" ; ")}${erreurs.length > 5 ? "…" : ""}`);
   const bilan = [e.reussis && pluriel(e.reussis, "fichier envoyé", "fichiers envoyés"), e.ignores && `${e.ignores} déjà sur le NAS`].filter(Boolean).join(", ");
   if (bilan) message(bilan + ".");
 }

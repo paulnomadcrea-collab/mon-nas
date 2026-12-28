@@ -1,6 +1,8 @@
 {
- "version": "2.1",
+ "version": "2.2",
  "notes": [
-  "Mises à jour proposées depuis le tableau de bord, protégées par un code de contrôle"
+  "Centre de notifications, avec une cloche en haut de l'écran",
+  "Sur mobile, les alertes n'encombrent plus le tableau de bord",
+  "Sur ordinateur, les alertes et messages peuvent être fermés"
  ]
 }
