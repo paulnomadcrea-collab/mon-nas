@@ -1,9 +1,6 @@
 {
- "version": "2.9",
+ "version": "2.10",
  "notes": [
-  "Tes appareils apparaissent autour de la montagne, reliés au NAS en direct",
-  "Optimiser le Wi-Fi : signal en direct, conseils et test de vitesse, dans la carte Réseau",
-  "Un envoi coupé par le Wi-Fi reprend tout seul",
-  "Si Tailscale est fermé ou désactivé sur le NAS, il est relancé tout seul"
+  "La montagne n'affiche plus que tes propres appareils, sans les relais de Tailscale"
  ]
 }

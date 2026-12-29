@@ -36,7 +36,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.9"
+VERSION = "2.10"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -1473,7 +1473,8 @@ class Connexion:
                   "MacBook.", "NeedsMachineAuth": "Ce MacBook attend d'être approuvé dans Tailscale."}.get(etat)
         if not raison and (etat not in (None, "Running") or moi.get("Online") is False):
             raison = "Tailscale n'arrive pas à se connecter."
-        appareils = [self.appareil(a) for a in (v.get("Peer") or {}).values() if isinstance(a, dict)]
+        suffixe = str(v.get("MagicDNSSuffix") or "").strip(".").lower()
+        appareils = [self.appareil(a) for a in (v.get("Peer") or {}).values() if isinstance(a, dict) and self.a_moi(a, suffixe)]
         expire = None
         try:
             expire = calendar.timegm(time.strptime(str(moi.get("KeyExpiry"))[:19], "%Y-%m-%dT%H:%M:%S"))
@@ -1481,6 +1482,14 @@ class Connexion:
             pass
         return {"ok": not raison, "raison": raison, "expire": expire, "nom": self.appareil(moi)["nom"],
                 "appareils": sorted(appareils, key=lambda a: (not a["en_ligne"], a["nom"]))[:30]}
+
+    @staticmethod
+    def a_moi(a, suffixe):
+        """Écarte les relais que Tailscale ajoute lui-même quand un lien de partage ou une galerie est ouvert à Internet."""
+        nom = str(a.get("DNSName") or "").strip(".").lower()
+        if "funnel-ingress" in nom or "funnel-ingress" in str(a.get("HostName") or "").lower() or a.get("ShareeNode"):
+            return False
+        return not suffixe or nom.endswith("." + suffixe)
 
     @staticmethod
     def appareil(a):
