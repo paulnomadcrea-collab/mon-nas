@@ -36,7 +36,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.8"
+VERSION = "2.9"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -174,6 +174,22 @@ def lire_wifi(airport):
     force = int(rssi.group(1)) if rssi else 0
     qualite = None if force >= 0 else "bon" if force >= -62 else "moyen" if force >= -73 else "faible"
     return int(debit.group(1)) if debit and int(debit.group(1)) > 0 else None, qualite
+
+
+def detail_wifi(airport):
+    """Tout ce qui sert à choisir la place du Mac et la bande de la box."""
+    def champ(nom, motif=r"-?\d+"):
+        m = re.search(r"^\s*%s: (%s)" % (nom, motif), airport, re.M)
+        return m.group(1) if m else None
+    force, bruit = int(champ("agrCtlRSSI") or 0), int(champ("agrCtlNoise") or 0)
+    if force >= 0:
+        return None
+    canal = (champ("channel", r"[\d,-]+") or "").split(",")
+    numero_canal = int(canal[0]) if canal[0].isdigit() else None
+    debit, qualite = lire_wifi(airport)
+    return {"force": force, "bruit": bruit if bruit < 0 else None, "canal": numero_canal, "debit": debit, "qualite": qualite,
+            "bande": None if numero_canal is None else "5 GHz" if numero_canal > 14 else "2,4 GHz",
+            "largeur": int(canal[1]) if len(canal) > 1 and canal[1].isdigit() else 20}
 
 
 def lire_ethernet(ifconfig):
@@ -817,6 +833,7 @@ OBLIGATOIRES = {"serveur.py", "installer.sh", "web/index.html", "web/app.js", "w
 CHEMIN_MAJ = re.compile(r"^(serveur\.py|installer\.sh|LISEZMOI\.txt|web/[A-Za-z0-9_-][A-Za-z0-9._-]*)$")
 PRECEDENT = os.path.join(ICI, "precedent")
 TAILLE_MAJ = 20 * 1024 ** 2
+TAILLE_TEST = 256 * 1024 ** 2
 envois = set()
 reserves = {}  # envois en cours : disque et octets encore attendus
 jetons_maj = {}
@@ -1380,7 +1397,7 @@ class Veille:
 
 # ---------------------------------------------------------------- connexion du NAS
 
-AIRPORT = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport"
+AIRPORT = os.environ.get("MON_NAS_AIRPORT") or "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport"
 SONDES = [s.rsplit(":", 1) for s in (os.environ.get("MON_NAS_SONDES") or "captive.apple.com:443 one.one.one.one:443").split()]
 TEMOIN = re.compile(r"^https://hc-ping\.com/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 
@@ -1409,6 +1426,7 @@ class Connexion:
         self.pouls = lire_json("pouls.json", 0)
         self.rates = {"internet": 0, "tailscale": 0}
         self.debut_panne = None
+        self.relance = 0
         self.temoin_envoi = 0
         self.temoin_ok = None
         self.temoin_message = None
@@ -1455,12 +1473,38 @@ class Connexion:
                   "MacBook.", "NeedsMachineAuth": "Ce MacBook attend d'être approuvé dans Tailscale."}.get(etat)
         if not raison and (etat not in (None, "Running") or moi.get("Online") is False):
             raison = "Tailscale n'arrive pas à se connecter."
+        appareils = [self.appareil(a) for a in (v.get("Peer") or {}).values() if isinstance(a, dict)]
         expire = None
         try:
             expire = calendar.timegm(time.strptime(str(moi.get("KeyExpiry"))[:19], "%Y-%m-%dT%H:%M:%S"))
         except ValueError:
             pass
-        return {"ok": not raison, "raison": raison, "expire": expire}
+        return {"ok": not raison, "raison": raison, "expire": expire, "nom": self.appareil(moi)["nom"],
+                "appareils": sorted(appareils, key=lambda a: (not a["en_ligne"], a["nom"]))[:30]}
+
+    @staticmethod
+    def appareil(a):
+        try:
+            vu = calendar.timegm(time.strptime(str(a.get("LastSeen"))[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            vu = 0
+        return {"nom": str(a.get("DNSName") or a.get("HostName") or "").split(".")[0][:60], "systeme": str(a.get("OS") or "")[:20],
+                "ip": next((str(i) for i in a.get("TailscaleIPs") or [] if "." in str(i)), None),
+                "relais": a.get("Active") is True and not a.get("CurAddr"), "en_ligne": a.get("Online") is True, "vu": vu if vu > 0 else None}
+
+    def reconnecter(self, ts):
+        """Relance Tailscale s'il a été fermé ou désactivé : sans lui, le NAS n'est plus joignable de l'extérieur."""
+        if ts["ok"] or time.time() - self.relance < self.pas * 10:
+            return
+        if "désactivé" in ts["raison"]:
+            action = [lambda: tailscale("up", delai=25)]
+        elif "fermé" in ts["raison"]:
+            action = [lambda: commande("open", "-g", "-j", "-a", TAILSCALE.split("/Contents/")[0], delai=20)]
+        else:  # déconnecté du compte ou en attente d'accord : seul le propriétaire peut agir
+            return
+        self.relance = time.time()
+        print("%s %s Je le relance." % (time.strftime("%Y-%m-%d %H:%M"), ts["raison"]), flush=True)
+        action[0]()
 
     def relever(self):
         m = re.search(r"interface: (\S+)", texte("route", "-n", "get", "default"))
@@ -1477,6 +1521,8 @@ class Connexion:
         en_ligne, ts = self.internet(), self.tailscale()
         self.rates["internet"] = 0 if en_ligne else self.rates["internet"] + 1
         self.rates["tailscale"] = self.rates["tailscale"] + 1 if en_ligne and ts and not ts["ok"] else 0
+        if ts and self.rates["tailscale"] >= 2:
+            self.reconnecter(ts)
         # deux relevés d'affilée avant de parler de coupure
         e["internet"] = en_ligne or self.rates["internet"] < 2
         if ts and not ts["ok"] and self.rates["tailscale"] < 2 and en_ligne:
@@ -2495,6 +2541,33 @@ class Requete(BaseHTTPRequestHandler):
         partages.supprimer(q["id"])
         self.json(partages.etat())
 
+    def wifi(self, q):
+        """Mesure immédiate, pour voir le signal bouger pendant qu'on déplace le Mac."""
+        m = re.search(r"interface: (\S+)", texte("route", "-n", "get", "default"))
+        port = lire_ports(texte("networksetup", "-listallhardwareports")).get(m.group(1), "") if m else ""
+        self.json({"wifi": detail_wifi(texte(AIRPORT, "-I")) if "Wi-Fi" in port or "AirPort" in port else None})
+
+    def debit_recu(self, q):
+        """Test de vitesse : des octets au hasard, rien n'est lu sur les disques."""
+        bloc, reste = os.urandom(1 << 20), TAILLE_TEST
+        self.entetes(200, "application/octet-stream", reste, [("Cache-Control", "no-store")])
+        while reste > 0:
+            self.wfile.write(bloc)
+            reste -= len(bloc)
+
+    def debit_envoi(self, q):
+        """Test de vitesse : les octets reçus sont oubliés aussitôt."""
+        reste = int(self.headers.get("Content-Length") or 0)
+        if not 0 < reste <= TAILLE_TEST:
+            raise Erreur(413, "Test trop gros.")
+        while reste > 0:
+            bloc = self.rfile.read(min(1 << 20, reste))
+            if not bloc:
+                raise ConnectionResetError
+            reste -= len(bloc)
+        self.close_connection = False
+        self.json({"ok": True})
+
     def regler_temoin(self, q):
         connexion.regler_temoin(q["url"])
         self.json(connexion.fiche() or {})
@@ -2926,6 +2999,9 @@ ROUTES = {
     ("POST", "/api/dossier"): Requete.creer_dossier,
     ("POST", "/api/renommer"): Requete.renommer,
     ("GET", "/api/place"): lambda s, q: s.json({"libre": place(situer(q.get("dossier", ""))[1])}),
+    ("GET", "/api/wifi"): Requete.wifi,
+    ("GET", "/api/debit"): Requete.debit_recu,
+    ("PUT", "/api/debit"): Requete.debit_envoi,
     ("POST", "/api/temoin"): Requete.regler_temoin,
     ("GET", "/api/partages"): lambda s, q: s.json(partages.etat()),
     ("POST", "/api/partages/activer"): Requete.activer_partages,

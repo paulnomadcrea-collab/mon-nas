@@ -1,8 +1,9 @@
 {
- "version": "2.8",
+ "version": "2.9",
  "notes": [
-  "Galeries clients : un lien et un mot de passe pour montrer un dossier de photos, avec couverture, chapitres et plein écran",
-  "Le client choisit ses favoris et t'envoie sa sélection, avec les noms des photos à copier",
-  "Téléchargement au choix : aucun, format web sans position GPS, ou originaux"
+  "Tes appareils apparaissent autour de la montagne, reliés au NAS en direct",
+  "Optimiser le Wi-Fi : signal en direct, conseils et test de vitesse, dans la carte Réseau",
+  "Un envoi coupé par le Wi-Fi reprend tout seul",
+  "Si Tailscale est fermé ou désactivé sur le NAS, il est relancé tout seul"
  ]
 }

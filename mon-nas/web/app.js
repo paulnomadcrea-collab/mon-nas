@@ -18,6 +18,7 @@ function el(tag, props = {}, ...enfants) {
 const TRACES = {
   dossiers: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   disque: "M5 4h14l2 10v6H3v-6zM3 14h18M17 17v.01",
+  mobile: "M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2",
   finder: "M4 5h16v11H4zM9 20h6M12 16v4", sortie: "M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M10 8l-4 4 4 4M6 12h9",
   cpu: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4", ram: "M3 8h18v8H3zM7 16v3M12 16v3M17 16v3M8 11v2M12 11v2M16 11v2",
   reseau: "M4 9a12 12 0 0 1 16 0M7 12.5a8 8 0 0 1 10 0M10 16a3.5 3.5 0 0 1 4 0M12 19v.01", batterie: "M3 8h15v8H3zM21 11v2M6 11v2M9 11v2M12 11v2",
@@ -423,6 +424,28 @@ function accueil() {
   const moi = generation;
   const titre = el("h1", {}, "Mon NAS"), date = el("p", {class: "doux"}), avis = el("div", {class: "avis"});
   const repere = el("p", {class: "repere"});
+  const liaisons = el("svg", {class: "liaisons", viewBox: "0 0 1300 705", "aria-hidden": "true"}), postes = el("ul", {class: "postes", "aria-label": "Appareils reliés au NAS"});
+  let reseauDessine = "";
+
+  // Le NAS au sommet, les autres appareils Tailscale autour de la montagne
+  function dessinerReseau(ts) {
+    const tous = ts && ts.ok ? ts.appareils || [] : [], cle = JSON.stringify(tous.map(a => [a.nom, a.en_ligne, a.systeme]));
+    if (cle === reseauDessine) return;
+    reseauDessine = cle;
+    const montres = tous.length > 4 ? tous.slice(0, 3) : tous, places = [[21, 78], [79, 78], [22, 30], [78, 30]];
+    const noeuds = montres.map(a => ({nom: a.nom || a.ip || "Appareil", etat: a.en_ligne ? "En ligne" : "Hors ligne", actif: a.en_ligne, ico: a.systeme === "iOS" || a.systeme === "android" ? "mobile" : "finder"}));
+    if (tous.length > 4) { const r = tous.slice(3); noeuds.push({nom: `${r.length} autres`, etat: pluriel(r.filter(a => a.en_ligne).length, "en ligne", "en ligne"), actif: r.some(a => a.en_ligne), ico: "reseau"}); }
+    const S = [617, 62];
+    liaisons.replaceChildren(...noeuds.flatMap((n, i) => {
+      const x = places[i][0] * 13, y = places[i][1] * 7.05, d = `M${S[0]} ${S[1]}Q${(S[0] + x) / 2 + (x - S[0]) * .22} ${(S[1] + y) / 2 - 70} ${x} ${y}`;
+      return [el("path", {class: n.actif ? "halo" : "halo discret", d}), el("path", {class: n.actif ? "actif" : "", d})];
+    }), ...(noeuds.length ? [el("circle", {cx: S[0], cy: S[1], r: 11})] : []));
+    postes.replaceChildren(...noeuds.map((n, i) => {
+      const li = el("li", {}, el("button", {type: "button", class: "poste" + (n.actif ? " actif" : ""), onclick: () => voirConnexion(), title: n.nom}, icone(n.ico), el("span", {}, el("b", {}, n.nom), el("small", {}, n.etat))));
+      [li.style.left, li.style.top] = places[i].map(v => v + "%");  // la CSP refuse l'attribut style
+      return li;
+    }));
+  }
   const espace = carte("disque", "Espace libre", {classe: "degrade", action: ["Ouvrir les fichiers", "#/fichiers"]});
   const cpu = carte("cpu", "Processeur"), ram = carte("ram", "Mémoire"), reseau = carte("reseau", "Réseau", {ouvrir: ["Voir la connexion du NAS", () => voirConnexion()]}), batterie = carte("batterie", "Batterie");
   const finder = carte("finder", "Partage Finder", {action: ["Ouvrir dans le Finder", `smb://${location.hostname}`]});
@@ -461,6 +484,7 @@ function accueil() {
     finder.maj(e.finder ? "Actif" : "Inactif", "", e.finder ? "Les disques s'ouvrent sur ton Mac" : "À activer dans Partage");
     repere.replaceChildren(el("b", {}, e.nom), e.demarre ? `Allumé depuis ${duree(e.heure - e.demarre)}` : "En ligne");
     repere.hidden = false;
+    dessinerReseau(e.connexion && e.connexion.tailscale);
     version.textContent = `Mon NAS, version ${e.version}`;
     liens.hidden = !e.partages;
     liens.lastChild.textContent = pluriel(e.partages, "lien de partage actif", "liens de partage actifs");
@@ -471,6 +495,7 @@ function accueil() {
 
   function dessinerAvis() {
     const l = centre.visibles(), n = l.filter(a => a.genre === "alerte").length, cachees = centre.toutes().some(a => a.genre === "alerte") && !n;
+    liaisons.parentNode && liaisons.parentNode.classList.toggle("coupe", l.some(a => a.cle === "panne"));
     if (dernier || n) titre.textContent = l.some(a => a.cle === "panne") ? "NAS injoignable" : surMobile() ? "Mon NAS" /* les alertes passent par la cloche */ : n > 1 ? `${n} points à vérifier` : n ? "Un point à vérifier" : cachees ? "NAS en service" : "Tout fonctionne";
     const cle = JSON.stringify(l);
     if (cle === avis.dataset.cle) return;  // ne pas redessiner sous le doigt
@@ -528,7 +553,7 @@ function accueil() {
 
   cadre("accueil", [
     el("div", {class: "scene-haute"},
-      el("div", {class: "hero"}, titre, date, avis, el("div", {class: "relief"}, el("img", {src: "/relief.webp", alt: ""}), repere)),
+      el("div", {class: "hero"}, titre, date, avis, el("div", {class: "relief"}, el("div", {class: "massif"}, el("img", {src: "/relief.webp", alt: ""}), liaisons, repere, postes))),
       el("div", {class: "cartes"}, espace.noeud, cpu.noeud, ram.noeud, reseau.noeud, batterie.noeud, finder.noeud)),
     el("div", {class: "bandeau"}, el("div", {class: "dedans"},
       el("div", {class: "section"}, el("h2", {}, "Disques et dossiers"), el("button", {type: "button", class: "bt clair", onclick: gererDisques}, "Gérer les disques")), groupes, liens,
@@ -702,6 +727,86 @@ function etatReseau(e) {
   if (x.tailscale && !x.tailscale.ok) return `${x.type}, Tailscale coupé`;
   return [x.type, x.signal ? `signal ${x.signal}` : debitLien(x.debit)].filter(Boolean).join(", ");
 }
+// Signal en direct, conseils et test de vitesse entre cet appareil et le NAS
+function conseilsWifi(w) {
+  if (!w) return ["Le NAS est branché en Ethernet : c'est la liaison la plus rapide et la plus stable."];
+  const l = [], cinq = w.bande === "5 GHz";
+  if (w.force < -73) l.push("Le signal est trop faible. Rapproche le MacBook de la box en regardant la valeur monter : vise -60 dBm ou mieux.");
+  else if (w.force < -62) l.push("Le signal est moyen. Quelques mètres de moins, ou un mur de moins, peuvent changer beaucoup.");
+  if (!cinq && w.bande) l.push(w.force >= -65 ? "Tu es en 2,4 GHz alors que le signal est bon : passe sur le réseau 5 GHz de la box, bien plus rapide de près." : "Tu es en 2,4 GHz. Une fois rapproché, passe sur le réseau 5 GHz de la box.");
+  if (cinq && w.largeur < 80 && w.force >= -65) l.push(`La box utilise un canal de ${w.largeur} MHz. Si elle le permet, choisis 80 MHz dans ses réglages Wi-Fi 5 GHz.`);
+  if (w.bruit && w.force - w.bruit < 25 && w.force >= -73) l.push("Il y a beaucoup de parasites. Éloigne le disque USB et son câble du MacBook, ou change le canal de la box.");
+  return l.length ? l : ["Le Wi-Fi est bien réglé. Pour aller plus vite, il faut un câble Ethernet."];
+}
+async function mesurerReception(suivre) {
+  const arret = new AbortController(), r = await fetch("/api/debit", {cache: "no-store", signal: arret.signal});
+  if (!r.ok) throw new Error("Le test n'a pas pu démarrer.");
+  const lecteur = r.body.getReader();
+  let n = 0, debut = 0;
+  for (;;) {
+    const {done, value} = await lecteur.read();
+    if (done) break;
+    if (!debut) { debut = performance.now(); continue; }
+    n += value.length;
+    const s = (performance.now() - debut) / 1000;
+    if (s > .3) suivre(n / s);
+    if (s > 6) break;
+  }
+  arret.abort();
+  return n / Math.max(.001, (performance.now() - debut) / 1000);
+}
+function mesurerEnvoi(suivre) {
+  const bloc = new Uint8Array(1 << 20);
+  for (let i = 0; i < bloc.length; i += 65536) crypto.getRandomValues(bloc.subarray(i, i + 65536));
+  const corps = new Blob(Array(192).fill(bloc));
+  return new Promise((ok, non) => {
+    const x = new XMLHttpRequest();
+    let debut = 0, base = 0, v = 0;
+    const fin = () => { x.onabort = null; ok(v); };
+    x.open("PUT", "/api/debit");
+    x.setRequestHeader("X-Mon-NAS", "1");
+    x.upload.onprogress = e => {
+      if (!debut) { debut = performance.now(); base = e.loaded; return; }
+      const s = (performance.now() - debut) / 1000;
+      if (s > .3) { v = (e.loaded - base) / s; suivre(v); }
+      if (s > 6) { x.abort(); fin(); }
+    };
+    x.onload = () => { if (!v) v = corps.size / Math.max(.001, (performance.now() - depart) / 1000); return x.status === 200 ? fin() : non(new Error("Le test a été refusé.")); };
+    x.onerror = () => non(new Error("La liaison a été coupée pendant le test."));
+    const depart = performance.now();
+    x.send(corps);
+  });
+}
+function optimiser() {
+  const valeur = el("p", {class: "signal num"}, "–"), detail = el("p", {class: "sous num"}, "Mesure en cours…"), jauge = el("i"), conseils = el("ul", {class: "notes"}), erreur = el("p", {class: "erreur", role: "alert"});
+  const recu = el("b", {class: "num"}, "–"), envoye = el("b", {class: "num"}, "–"), bilan = el("p", {class: "sous"}, "Le test dure douze secondes et n'écrit rien sur tes disques.");
+  const go = el("button", {type: "button", class: "bt plein", onclick: tester}, "Tester la vitesse");
+  const d = dialogue("Optimiser la liaison", el("div", {}, el("h2", {}, "Optimiser la liaison"), el("div", {class: "mesure"}, valeur, el("div", {class: "reglette"}, jauge), detail), conseils,
+    el("h3", {}, "Vitesse entre cet appareil et le NAS"), el("div", {class: "vitesses"}, el("div", {}, el("span", {class: "sous"}, "Du NAS vers ici"), recu), el("div", {}, el("span", {class: "sous"}, "D'ici vers le NAS"), envoye)), bilan, erreur,
+    el("div", {class: "actions"}, el("button", {type: "button", class: "bt", onclick: () => d.close()}, "Fermer"), go)), "large");
+  let vu = "", mesure = false;
+  async function tester() {
+    go.disabled = true; mesure = true; erreur.textContent = ""; recu.textContent = envoye.textContent = "–";
+    const pose = n => v => { n.textContent = taille(v) + "/s"; };
+    try { pose(recu)(await mesurerReception(pose(recu))); pose(envoye)(await mesurerEnvoi(pose(envoye))); bilan.textContent = "Déplace le MacBook ou change de réseau, puis relance le test pour comparer."; }
+    catch (e) { if (d.isConnected) erreur.textContent = e.message; }
+    mesure = false; go.disabled = false;
+  }
+  (async function suivre() {
+    if (!d.isConnected) return;
+    if (!mesure) try {
+      const {wifi: w} = await api("wifi");
+      valeur.textContent = w ? `${w.force} dBm` : "Ethernet";
+      detail.textContent = w ? ["Signal " + w.qualite, w.bande, w.canal && `canal ${w.canal}`, debitLien(w.debit)].filter(Boolean).join(", ") : "Liaison par câble";
+      jauge.style.width = (w ? Math.min(100, Math.max(4, (w.force + 90) * 2.5)) : 100) + "%";
+      const l = conseilsWifi(w), cle = l.join();
+      if (cle !== vu) { vu = cle; conseils.replaceChildren(...l.map(t => el("li", {}, t))); }
+    } catch (e) { detail.textContent = e.message; }
+    setTimeout(suivre, 2000);
+  })();
+}
+
+const SYSTEMES = {macOS: "Mac", iOS: "iPhone ou iPad", windows: "Windows", linux: "Linux", android: "Android"};
 const CAUSES = {arret: "NAS éteint", veille: "NAS en veille ou arrêté", internet: "Internet coupé"};
 
 function voirConnexion() {
@@ -721,11 +826,15 @@ function voirConnexion() {
     vu = cle;
     const ts = x.tailscale;
     corps.replaceChildren(el("h2", {}, "Connexion du NAS"), el("ul", {class: "lignes-disques"},
-      ligne(!!x.type && x.signal !== "faible", x.type || "Aucun réseau", [x.signal && `Signal ${x.signal}`, debitLien(x.debit), x.ip].filter(Boolean).join(", ") || "Vérifie le câble ou le Wi-Fi"),
+      ligne(!!x.type && x.signal !== "faible", x.type || "Aucun réseau", [x.signal && `Signal ${x.signal}`, debitLien(x.debit), x.ip].filter(Boolean).join(", ") || "Vérifie le câble ou le Wi-Fi", el("button", {type: "button", class: "bt cadre", onclick: () => { d.close(); optimiser(); }}, x.type === "Wi-Fi" ? "Optimiser" : "Tester")),
       ligne(x.internet, "Internet", x.internet ? "Connecté" : "Coupé. Vérifie la box."),
       ligne(ts ? ts.ok : null, "Accès à distance", !ts ? "Tailscale n'est pas installé" : !ts.ok ? ts.raison : ts.expire ? `Tailscale connecté, clé valable jusqu'au ${jour(ts.expire)}` : "Tailscale connecté, sans expiration"),
       ligne(x.https ? true : null, "Tableau de bord", x.https ? "Accès chiffré uniquement" : "Aussi accessible en http sur le réseau local"),
       ligne(x.temoin ? x.temoin_ok !== false : null, "Alerte hors ligne", !x.temoin ? "Pas encore configurée" : x.temoin_ok === false ? "Healthchecks ne répond pas" : "Active, avec Healthchecks", el("button", {type: "button", class: "bt cadre", onclick: regler}, x.temoin ? "Modifier" : "Configurer"))),
+    ts && ts.ok && (ts.appareils || []).length ? el("section", {}, el("h3", {}, "Tes appareils sur Tailscale"), el("ul", {class: "lignes-disques"},
+      ligne(true, ts.nom || "NAS", "Ce NAS"),
+      ts.appareils.map(a => ligne(a.en_ligne ? true : null, a.nom || a.ip, [SYSTEMES[a.systeme] || a.systeme, a.en_ligne ? (a.relais ? "en ligne par un relais, plus lent" : "en ligne") : a.vu ? `vu le ${jour(a.vu)}` : "hors ligne", a.ip].filter(Boolean).join(", ")))),
+      el("p", {class: "doux aide"}, "Sur iPhone, l'app Tailscale peut se connecter toute seule : ouvre ses réglages, puis VPN On Demand.")) : "",
     el("h3", {}, "Dernières coupures"),
     x.coupures.length ? el("ul", {class: "coupures"}, x.coupures.map(c => el("li", {}, el("span", {}, CAUSES[c.cause] || c.cause), el("span", {class: "sous num"}, `${new Date(c.debut * 1000).toLocaleString("fr-FR", {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"})}, pendant ${duree(Math.max(60, c.fin - c.debut))}`))))
       : el("p", {class: "doux aide"}, "Aucune coupure relevée pour l'instant."),
@@ -826,7 +935,7 @@ function televerser({f, sous}, dossier, progres) {
     x.setRequestHeader("X-Mon-NAS", "1");
     x.upload.onprogress = e => progres(e.loaded);
     x.onload = () => { if (x.status === 200) return ok(); let r = {}; try { r = JSON.parse(x.responseText); } catch { /* réponse vide */ } non(new Error(r.erreur || "envoi refusé")); };
-    x.onerror = () => non(new Error("connexion interrompue"));
+    x.onerror = () => non(Object.assign(new Error("connexion interrompue"), {reseau: true}));
     x.onabort = () => non(new Error(""));
     x.send(f);
   });
@@ -879,11 +988,21 @@ async function vider() {
     while (e.file.length && !e.arret) {
       const {x, dossier} = e.file.shift(), a = {partis: 0};
       e.numero++;
-      const envoi = televerser(x, dossier, n => { a.partis = Math.min(n, x.f.size); montrer(); });
-      e.actifs.set(envoi, a);
-      montrer();
-      try { await envoi.fin; e.reussis++; } catch (err) { if (err.message) erreurs.push(`${x.f.name} : ${err.message}`); }
-      e.actifs.delete(envoi);
+      for (let essai = 1; ; essai++) {  // une coupure de Wi-Fi ne fait plus échouer l'envoi : le fichier repart quand la liaison revient
+        a.partis = 0;
+        // le fichier a pu arriver en entier juste avant la coupure
+        if (essai > 1) try { if (!(await dejaPresents([x], dossier)).length) { e.reussis++; break; } } catch { /* liaison pas encore revenue */ }
+        const envoi = televerser(x, dossier, n => { a.partis = Math.min(n, x.f.size); montrer(); });
+        e.actifs.set(envoi, a);
+        montrer();
+        let echec = null;
+        try { await envoi.fin; } catch (err) { echec = err; }
+        e.actifs.delete(envoi);
+        if (!echec) { e.reussis++; break; }
+        if (echec.reseau && essai < 5 && !e.arret) { await new Promise(ok => setTimeout(ok, essai * 3000)); if (!e.arret) continue; }
+        else if (echec.message) erreurs.push(`${x.f.name} : ${echec.message}`);
+        break;
+      }
       e.fait += x.f.size;
       montrer();
       if (vueActuelle && ++e.finis % 25 === 0) vueActuelle.recharger();

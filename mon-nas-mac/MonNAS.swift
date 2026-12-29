@@ -17,6 +17,16 @@ struct Reglages {
     static var partage: String { get { d.string(forKey: "partage") ?? "" } set { d.set(newValue, forKey: "partage") } }
     static var auto: Bool { get { d.bool(forKey: "auto") } set { d.set(newValue, forKey: "auto") } }
 
+    static var tailscaleAuto: Bool { get { d.object(forKey: "tailscaleAuto") as? Bool ?? true } set { d.set(newValue, forKey: "tailscaleAuto") } }
+    /// Vrai si l'une des adresses passe par Tailscale : nom en .ts.net ou adresse de 100.64.0.0 à 100.127.255.255.
+    static var parTailscale: Bool {
+        [adresse, dehors].contains { a in
+            guard let h = url(a)?.host?.lowercased() else { return false }
+            let n = h.split(separator: ".").compactMap { Int($0) }
+            return h.hasSuffix(".ts.net") || (n.count == 4 && n[0] == 100 && (64...127).contains(n[1]))
+        }
+    }
+
     static var web: URL? { url(active) }
     static func url(_ a: String) -> URL? { a.isEmpty ? nil : URL(string: (a.contains("://") ? "" : "http://") + a + "/") }
     static var hote: String { web?.host ?? "" }
@@ -90,6 +100,113 @@ enum Disque {
     }
 }
 
+// MARK: - Tailscale
+
+/// Pilote l'app Tailscale installée sur ce Mac. Le compte et les clés restent dans Tailscale : rien n'est lu ni gardé ici.
+enum Tailscale {
+    enum Etat: Equatable { case inconnu, absent, ferme, arrete, deconnecte, approbation, demarrage, connecte }
+    struct Appareil { let nom: String; let enLigne: Bool }
+    struct Releve { var etat: Etat; var appareils: [Appareil] }
+
+    private static let identifiants = ["io.tailscale.ipn.macsys", "io.tailscale.ipn.macos"]  // site officiel, App Store
+
+    static func app() -> URL? {
+        if let u = identifiants.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first { return u }
+        let u = URL(fileURLWithPath: "/Applications/Tailscale.app")
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }
+
+    private static func ouverte() -> Bool {
+        identifiants.contains { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
+    }
+
+    /// Lance une commande Tailscale et l'interrompt si elle attend trop longtemps.
+    private static func commande(_ arguments: [String], delai: Double) -> Data? {
+        guard let app = app() else { return nil }
+        let p = Process()
+        p.executableURL = app.appendingPathComponent("Contents/MacOS/Tailscale")
+        p.arguments = arguments
+        var env = ProcessInfo.processInfo.environment
+        env["TAILSCALE_BE_CLI"] = "1"
+        p.environment = env
+        let sortie = Pipe()
+        p.standardOutput = sortie
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delai) { if p.isRunning { p.terminate() } }
+        let d = sortie.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return d
+    }
+
+    /// À appeler hors du fil principal.
+    static func lire() -> Releve {
+        guard app() != nil else { return Releve(etat: .absent, appareils: []) }
+        guard ouverte() else { return Releve(etat: .ferme, appareils: []) }
+        guard let d = commande(["status", "--json"], delai: 8) else { return Releve(etat: .inconnu, appareils: []) }
+        return analyser(d)
+    }
+
+    static func analyser(_ d: Data) -> Releve {
+        guard let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return Releve(etat: .demarrage, appareils: []) }
+        let etat: Etat
+        switch j["BackendState"] as? String ?? "" {
+        case "Running": etat = .connecte
+        case "Stopped": etat = .arrete
+        case "NeedsLogin": etat = .deconnecte
+        case "NeedsMachineAuth": etat = .approbation
+        default: etat = .demarrage
+        }
+        let pairs = (j["Peer"] as? [String: Any] ?? [:]).values.compactMap { $0 as? [String: Any] }
+        let appareils = pairs.map { a -> Appareil in
+            let nom = a["DNSName"] as? String ?? a["HostName"] as? String ?? ""
+            return Appareil(nom: nom.split(separator: ".").first.map(String.init) ?? "Appareil", enLigne: a["Online"] as? Bool ?? false)
+        }
+        return Releve(etat: etat, appareils: appareils.sorted { $0.enLigne != $1.enLigne ? $0.enLigne : $0.nom < $1.nom })
+    }
+
+    /// Ouvre Tailscale si besoin, l'active, puis attend la connexion. À appeler hors du fil principal.
+    static func activer() -> Releve {
+        guard let app = app() else { return Releve(etat: .absent, appareils: []) }
+        if !ouverte() {
+            let c = NSWorkspace.OpenConfiguration()
+            c.activates = false
+            c.hides = true
+            NSWorkspace.shared.openApplication(at: app, configuration: c, completionHandler: nil)
+        }
+        var r = lire()
+        var demande = false, deconnecteVu = false
+        for _ in 0..<25 {
+            switch r.etat {
+            case .connecte, .absent, .approbation: return r
+            case .deconnecte where deconnecteVu: return r
+            case .arrete where !demande:
+                demande = true
+                _ = commande(["up"], delai: 15)
+            case .deconnecte: deconnecteVu = true  // peut s'afficher un instant au démarrage : on relit une fois
+            default: break
+            }
+            Thread.sleep(forTimeInterval: 1)
+            r = lire()
+        }
+        return r
+    }
+
+    static func texte(_ e: Etat) -> String {
+        switch e {
+        case .connecte: return "Tailscale : connecté"
+        case .absent: return "Tailscale n'est pas installé"
+        case .ferme: return "Tailscale : fermé"
+        case .arrete: return "Tailscale : désactivé"
+        case .deconnecte: return "Tailscale : compte déconnecté"
+        case .approbation: return "Tailscale : Mac à approuver"
+        case .demarrage: return "Tailscale : connexion en cours…"
+        case .inconnu: return "Tailscale : état inconnu"
+        }
+    }
+}
+
 // MARK: - Fenêtre de réglages
 
 @MainActor
@@ -100,13 +217,14 @@ final class FenetreReglages: NSObject {
     private let partage = NSTextField(string: "")
     private let utilisateur = NSTextField(string: "")
     private let auto = NSButton(checkboxWithTitle: "Connecter le disque à l'ouverture de l'app", target: nil, action: nil)
+    private let tailscale = NSButton(checkboxWithTitle: "Activer Tailscale tout seul quand le NAS en a besoin", target: nil, action: nil)
     private let session = NSButton(checkboxWithTitle: "Lancer l'app à l'ouverture de session", target: nil, action: nil)
     private let etat = NSTextField(wrappingLabelWithString: "")
     private let valider = NSButton(title: "Enregistrer", target: nil, action: nil)
     var enregistre: () -> Void = {}
 
     init(titre: String) {
-        fenetre = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 460),
+        fenetre = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 490),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
         fenetre.title = titre
@@ -126,7 +244,7 @@ final class FenetreReglages: NSObject {
             etiquette("Adresse de secours, si la première ne répond pas"), dehors,
             etiquette("Nom du disque partagé"), partage,
             etiquette("Utilisateur de l'ancien MacBook"), utilisateur,
-            auto, session, etat, valider])
+            auto, tailscale, session, etat, valider])
         pile.orientation = .vertical
         pile.alignment = .leading
         pile.spacing = 8
@@ -147,6 +265,7 @@ final class FenetreReglages: NSObject {
         partage.stringValue = Reglages.partage
         utilisateur.stringValue = Reglages.utilisateur
         auto.state = Reglages.auto || Reglages.adresse.isEmpty ? .on : .off
+        tailscale.state = Reglages.tailscaleAuto ? .on : .off
         session.state = SMAppService.mainApp.status == .enabled ? .on : .off
         etat.stringValue = "Le mot de passe du disque est demandé par macOS et gardé dans ton trousseau."
         fenetre.center()
@@ -191,6 +310,7 @@ final class FenetreReglages: NSObject {
             Reglages.partage = self.partage.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             Reglages.utilisateur = self.utilisateur.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             Reglages.auto = self.auto.state == .on
+            Reglages.tailscaleAuto = self.tailscale.state == .on
             self.reglerSession(self.session.state == .on)
             self.fenetre.close()
             self.enregistre()
@@ -251,6 +371,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
     private var montage = false
     private var volume: Volume?
     private var destinations: [ObjectIdentifier: URL] = [:]
+    private var tailscale = Tailscale.Releve(etat: .inconnu, appareils: [])
+    private var activation = false
+    private let titreAbsence = NSTextField(labelWithString: "Le NAS ne répond pas")
+    private let detailAbsence = NSTextField(wrappingLabelWithString: "")
+    private let boutonTailscale = NSButton(title: "Activer Tailscale", target: nil, action: nil)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         construireMenu()
@@ -276,12 +401,87 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
             reglages.montrer()
         } else {
             montrerFenetre()
-            verifier { [weak self] ok in if ok && Reglages.auto { self?.connecter(ouvrir: false) } }
+            verifier { [weak self] ok in
+                if ok { if Reglages.auto { self?.connecter(ouvrir: false) } } else { self?.activerSiBesoin() }
+            }
+            lireTailscale()
         }
     }
 
+    // MARK: Tailscale
+
+    /// Au lancement et à la réouverture seulement : si tu désactives Tailscale exprès, l'app ne le rallume pas dans ton dos.
+    private func activerSiBesoin() {
+        if Reglages.tailscaleAuto && Reglages.parTailscale { lancerTailscale() } else { lireTailscale() }
+    }
+
+    private func lancerTailscale() {
+        guard !activation else { return }
+        activation = true
+        expliquerAbsence()
+        DispatchQueue.global().async {
+            let r = Tailscale.activer()
+            DispatchQueue.main.async {
+                self.activation = false
+                self.tailscale = r
+                self.expliquerAbsence()
+                guard r.etat == .connecte else { return }
+                self.verifier { ok in if ok && Reglages.auto { self.connecter(ouvrir: false) } }
+            }
+        }
+    }
+
+    private func lireTailscale() {
+        guard !activation else { return }
+        DispatchQueue.global().async {
+            let r = Tailscale.lire()
+            DispatchQueue.main.async {
+                guard !self.activation else { return }
+                self.tailscale = r
+                self.expliquerAbsence()
+            }
+        }
+    }
+
+    @objc private func actionTailscale() {
+        switch tailscale.etat {
+        case .absent:
+            if let u = URL(string: "https://tailscale.com/download/mac") { NSWorkspace.shared.open(u) }
+        case .deconnecte, .approbation:  // la connexion au compte se fait dans Tailscale, jamais ici
+            if let u = Tailscale.app() { NSWorkspace.shared.openApplication(at: u, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil) }
+        default: lancerTailscale()
+        }
+    }
+
+    private func expliquerAbsence() {
+        let e = tailscale.etat
+        var titre = "Le NAS ne répond pas"
+        var detail = "Vérifie que l'ancien MacBook est allumé et que sa session est ouverte. La fenêtre se rouvrira toute seule dès son retour."
+        var bouton = ""
+        if activation {
+            titre = "Connexion par Tailscale…"
+            detail = "J'active Tailscale sur ce Mac, puis j'ouvre le NAS. Cela prend quelques secondes."
+        } else if Reglages.parTailscale {
+            switch e {
+            case .absent: (titre, detail, bouton) = ("Tailscale n'est pas installé", "Ce NAS se joint par Tailscale. Installe-le sur ce Mac et connecte-toi avec le même compte.", "Télécharger Tailscale")
+            case .ferme, .arrete: (titre, detail, bouton) = ("Tailscale est désactivé", "Ce NAS se joint par Tailscale. Active-le pour ouvrir le tableau de bord.", "Activer Tailscale")
+            case .deconnecte: (titre, detail, bouton) = ("Connecte-toi à Tailscale", "Tailscale est déconnecté de ton compte. Ouvre-le depuis la barre des menus et connecte-toi avec le même compte que le NAS.", "Ouvrir Tailscale")
+            case .approbation: (titre, detail, bouton) = ("Ce Mac attend ton accord", "Approuve ce Mac dans la console Tailscale.", "Ouvrir Tailscale")
+            case .connecte: detail = "Tailscale est bien connecté sur ce Mac. " + detail
+            case .demarrage, .inconnu: bouton = "Activer Tailscale"
+            }
+        }
+        titreAbsence.stringValue = titre
+        detailAbsence.stringValue = detail
+        boutonTailscale.title = bouton
+        boutonTailscale.isHidden = bouton.isEmpty
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { if Reglages.adresse.isEmpty { reglages.montrer() } else { montrerFenetre() } }
+        if Reglages.adresse.isEmpty { if !flag { reglages.montrer() } } else {
+            if !flag { montrerFenetre() }
+            if !enLigne { activerSiBesoin() }
+        }
         return true
     }
 
@@ -311,18 +511,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
         let icone = NSImageView(image: NSApp.applicationIconImage)
         icone.widthAnchor.constraint(equalToConstant: 88).isActive = true
         icone.heightAnchor.constraint(equalToConstant: 88).isActive = true
-        let titre = NSTextField(labelWithString: "Le NAS ne répond pas")
-        titre.font = .systemFont(ofSize: 22, weight: .semibold)
-        let detail = NSTextField(wrappingLabelWithString: "Vérifie que l'ancien MacBook est allumé, que sa session est ouverte et que tu es sur le même réseau, ou que Tailscale est actif si tu es ailleurs. La fenêtre se rouvrira toute seule dès son retour.")
-        detail.alignment = .center
-        detail.textColor = .secondaryLabelColor
-        detail.widthAnchor.constraint(equalToConstant: 400).isActive = true
-        let boutons = NSStackView(views: [NSButton(title: "Réglages", target: self, action: #selector(ouvrirReglages)),
+        titreAbsence.font = .systemFont(ofSize: 22, weight: .semibold)
+        detailAbsence.alignment = .center
+        detailAbsence.textColor = .secondaryLabelColor
+        detailAbsence.widthAnchor.constraint(equalToConstant: 400).isActive = true
+        boutonTailscale.target = self
+        boutonTailscale.action = #selector(actionTailscale)
+        let boutons = NSStackView(views: [boutonTailscale, NSButton(title: "Réglages", target: self, action: #selector(ouvrirReglages)),
                                           NSButton(title: "Réessayer", target: self, action: #selector(reessayer))])
-        absence = NSStackView(views: [icone, titre, detail, boutons])
+        absence = NSStackView(views: [icone, titreAbsence, detailAbsence, boutons])
         absence.orientation = .vertical
         absence.spacing = 14
         absence.isHidden = true
+        expliquerAbsence()
 
         let contenu = NSView()
         fenetre.contentView = contenu
@@ -361,6 +562,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
             // Si la page est déjà là, elle signale elle-même une coupure passagère.
             self.web.isHidden = !self.charge
             self.absence.isHidden = self.charge
+            if !ok { self.lireTailscale() }
             self.actualiserVolume()
             fin(ok)
         }
@@ -433,6 +635,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         ajouter(menu, Reglages.adresse.isEmpty ? "NAS à configurer" : enLigne ? (Reglages.web?.scheme == "https" ? "NAS en ligne, accès chiffré" : "NAS en ligne") : "NAS injoignable", nil)
+        if Reglages.parTailscale {
+            ajouter(menu, activation ? "Tailscale : connexion en cours…" : Tailscale.texte(tailscale.etat), nil)
+            if tailscale.etat == .connecte && !tailscale.appareils.isEmpty {
+                let i = NSMenuItem(title: "Appareils", action: nil, keyEquivalent: "")
+                let m = NSMenu(title: "Appareils")
+                for a in tailscale.appareils { ajouter(m, (a.enLigne ? "● " : "○ ") + a.nom, nil) }
+                i.submenu = m
+                menu.addItem(i)
+            } else if !activation && tailscale.etat != .connecte && tailscale.etat != .inconnu {
+                ajouter(menu, tailscale.etat == .absent ? "Télécharger Tailscale" : [.deconnecte, .approbation].contains(tailscale.etat) ? "Ouvrir Tailscale" : "Activer Tailscale", #selector(actionTailscale), cible: self)
+            }
+            lireTailscale()
+        }
         menu.addItem(NSMenuItem.separator())
         ajouter(menu, "Tableau de bord", #selector(ouvrirTableau), cible: self)
         ajouter(menu, volume == nil ? "Connecter le disque" : "Ouvrir le disque dans le Finder", #selector(ouvrirDisque), cible: self)
