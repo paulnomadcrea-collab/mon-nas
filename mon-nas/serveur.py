@@ -36,7 +36,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.11"
+VERSION = "2.12"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -1426,6 +1426,81 @@ def duree_lisible(s):
     if minutes < 2880:
         return "%d h %02d" % divmod(minutes, 60)
     return "%d jours" % round(minutes / 1440)
+
+
+class GardienWifi:
+    """Garde le Wi-Fi actif, et le relance s'il se fige alors que le Mac est éveillé (capot fermé, écran éteint)."""
+
+    def __init__(self, pas=10):
+        self.pas = pas
+        self.carte = self.box = self.debut = None
+        self.rates = self.relances = 0
+        self.prochaine = 0
+        self.a_repondu = False
+        threading.Thread(target=self.boucle, daemon=True).start()
+
+    def joint(self):
+        if self.box and subprocess.run(["ping", "-c", "1", "-t", "2", self.box], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=8).returncode == 0:
+            return True
+        return connexion.internet()  # certaines box ignorent le ping
+
+    def tour(self):
+        route = texte("route", "-n", "get", "default")
+        carte, box = (re.search(n + r": (\S+)", route) for n in ("interface", "gateway"))
+        if carte:
+            port = lire_ports(texte("networksetup", "-listallhardwareports")).get(carte.group(1), "")
+            if "Wi-Fi" not in port and "AirPort" not in port:
+                self.carte = self.debut = None  # Ethernet : rien à surveiller ici
+                return
+            self.carte = carte.group(1)
+            self.box = box.group(1) if box else self.box
+        if not self.carte:
+            return
+        if self.joint():
+            if self.debut and self.relances:
+                connexion.debut_panne = None  # même coupure : une seule ligne dans l'historique
+                connexion.noter(self.debut, time.time(), "wifi")
+            self.debut, self.rates, self.relances, self.prochaine, self.a_repondu = None, 0, 0, 0, True
+            return
+        self.debut = self.debut or time.time()
+        self.rates += 1
+        if self.rates >= 3 and self.a_repondu and time.time() >= self.prochaine:
+            self.relancer()
+
+    def relancer(self):
+        if not re.search(r": On\b", texte("networksetup", "-getairportpower", self.carte)):
+            return  # éteint exprès
+        self.prochaine = time.time() + self.pas * min(180, 12 * 2 ** self.relances)
+        self.relances += 1
+        self.rates = 0
+        print("%s Le Wi-Fi ne répond plus alors que le Mac est éveillé. Je le relance." % time.strftime("%Y-%m-%d %H:%M"), flush=True)
+        ecrire_json("wifi.json", self.carte)
+        try:
+            texte("networksetup", "-setairportpower", self.carte, "off")
+            time.sleep(self.pas * .3)
+        finally:
+            self.rallumer(self.carte)
+
+    def rallumer(self, carte):
+        for _ in range(5):
+            sortie = texte("networksetup", "-setairportpower", carte, "on").strip()
+            if re.search(r": On\b", texte("networksetup", "-getairportpower", carte)):
+                ecrire_json("wifi.json", None)
+                return
+            time.sleep(self.pas * .2)
+        print("Le Wi-Fi ne se rallume pas : %s" % sortie[:200], flush=True)
+
+    def boucle(self):
+        interrompu = lire_json("wifi.json", None)  # le programme s'est arrêté pendant une relance
+        if interrompu:
+            self.rallumer(str(interrompu))
+        while True:
+            try:
+                self.tour()
+            except Exception as e:
+                print("Wi-Fi :", type(e).__name__, e, file=sys.stderr, flush=True)
+            time.sleep(self.pas)
 
 
 class Connexion:
@@ -3185,6 +3260,7 @@ if __name__ == "__main__":
         connexion = None
         veille = Veille(*rythme)
         connexion = Connexion(rythme[0])
+        GardienWifi(rythme[0] / 6)
         galeries = Galeries()
         partages = Partages()
         for l in partages.liens:

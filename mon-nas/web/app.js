@@ -827,7 +827,7 @@ function optimiser(versInternet) {
 }
 
 const SYSTEMES = {macOS: "Mac", iOS: "iPhone ou iPad", windows: "Windows", linux: "Linux", android: "Android"};
-const CAUSES = {arret: "NAS éteint", veille: "NAS en veille ou arrêté", internet: "Internet coupé"};
+const CAUSES = {arret: "NAS éteint", veille: "NAS en veille ou arrêté", internet: "Internet coupé", wifi: "Wi-Fi figé, relancé tout seul"};
 
 function voirConnexion() {
   const corps = el("div"), erreur = el("p", {class: "erreur", role: "alert"});

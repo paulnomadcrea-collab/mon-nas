@@ -1,6 +1,6 @@
 {
- "version": "2.11",
+ "version": "2.12",
  "notes": [
-  "Test de vitesse Internet lancé depuis le NAS, avec l'historique des mesures"
+  "Le NAS garde son Wi-Fi actif et le relance tout seul s'il se fige, capot fermé ou écran éteint"
  ]
 }
