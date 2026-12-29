@@ -374,3 +374,7 @@ dialog.large{max-height:calc(100dvh - 32px);overflow:auto}
 .vitesses{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
 .vitesses>div{padding:14px 18px;border-radius:22px;background:var(--page)}
 .vitesses b{display:block;font-size:1.4rem;font-weight:400}
+.internet{margin-top:26px}
+.internet .coupures{max-height:none}
+.vitesses~.bt.cadre{margin-top:12px;background:var(--nuit);color:#fff}
+.vitesses~.bt.cadre:disabled{opacity:.5}

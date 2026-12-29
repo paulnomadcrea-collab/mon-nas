@@ -36,7 +36,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "2.10"
+VERSION = "2.11"
 DEPOT = "https://raw.githubusercontent.com/paulnomadcrea-collab/mon-nas/main/"
 ICI = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(ICI, "web")
@@ -190,6 +190,16 @@ def detail_wifi(airport):
     return {"force": force, "bruit": bruit if bruit < 0 else None, "canal": numero_canal, "debit": debit, "qualite": qualite,
             "bande": None if numero_canal is None else "5 GHz" if numero_canal > 14 else "2,4 GHz",
             "largeur": int(canal[1]) if len(canal) > 1 and canal[1].isdigit() else 20}
+
+
+def lire_internet(sortie):
+    """Résultat de networkQuality, l'outil d'Apple. On lit le texte, où l'unité est écrite, plutôt que le JSON."""
+    def debit(sens):
+        m = re.findall(sens + r"(?:link|load) capacity:\s*([\d.]+)\s*([KMG]?)bps", sortie, re.I)
+        return round(float(m[-1][0]) * {"": 1e-6, "K": 1e-3, "M": 1, "G": 1000}[m[-1][1].upper()], 1) if m else None
+    delai = re.findall(r"Idle Latency:\s*([\d.]+)\s*milli", sortie, re.I)
+    v = {"recu": debit("Down"), "envoye": debit("Up"), "delai": round(float(delai[-1])) if delai else None}
+    return v if v["recu"] is not None and v["envoye"] is not None else None
 
 
 def lire_ethernet(ifconfig):
@@ -833,6 +843,8 @@ OBLIGATOIRES = {"serveur.py", "installer.sh", "web/index.html", "web/app.js", "w
 CHEMIN_MAJ = re.compile(r"^(serveur\.py|installer\.sh|LISEZMOI\.txt|web/[A-Za-z0-9_-][A-Za-z0-9._-]*)$")
 PRECEDENT = os.path.join(ICI, "precedent")
 TAILLE_MAJ = 20 * 1024 ** 2
+QUALITE = os.environ.get("MON_NAS_QUALITE") or "/usr/bin/networkQuality"
+test_internet = threading.Lock()
 TAILLE_TEST = 256 * 1024 ** 2
 envois = set()
 reserves = {}  # envois en cours : disque et octets encore attendus
@@ -2564,6 +2576,24 @@ class Requete(BaseHTTPRequestHandler):
             self.wfile.write(bloc)
             reste -= len(bloc)
 
+    def internet(self, q):
+        self.json({"mesures": lire_json("internet.json", [])})
+
+    def tester_internet(self, q):
+        """Vitesse entre le NAS et Internet, mesurée par le NAS lui-même."""
+        if not test_internet.acquire(blocking=False):
+            raise Erreur(409, "Un test est déjà en cours.")
+        try:
+            v = lire_internet(texte(QUALITE, "-s", delai=90))
+            if not v:
+                raise Erreur(502, "Le test n'a pas abouti. Vérifie qu'Internet fonctionne sur le NAS, puis réessaie.")
+            e = connexion.etat
+            v.update(date=int(time.time()), type=e.get("type"), signal=e.get("signal"))
+            ecrire_json("internet.json", ([v] + lire_json("internet.json", []))[:10])
+        finally:
+            test_internet.release()
+        self.internet(q)
+
     def debit_envoi(self, q):
         """Test de vitesse : les octets reçus sont oubliés aussitôt."""
         reste = int(self.headers.get("Content-Length") or 0)
@@ -3009,6 +3039,8 @@ ROUTES = {
     ("POST", "/api/renommer"): Requete.renommer,
     ("GET", "/api/place"): lambda s, q: s.json({"libre": place(situer(q.get("dossier", ""))[1])}),
     ("GET", "/api/wifi"): Requete.wifi,
+    ("GET", "/api/internet"): Requete.internet,
+    ("POST", "/api/internet"): Requete.tester_internet,
     ("GET", "/api/debit"): Requete.debit_recu,
     ("PUT", "/api/debit"): Requete.debit_envoi,
     ("POST", "/api/temoin"): Requete.regler_temoin,

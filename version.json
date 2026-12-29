@@ -1,6 +1,6 @@
 {
- "version": "2.10",
+ "version": "2.11",
  "notes": [
-  "La montagne n'affiche plus que tes propres appareils, sans les relais de Tailscale"
+  "Test de vitesse Internet lancé depuis le NAS, avec l'historique des mesures"
  ]
 }

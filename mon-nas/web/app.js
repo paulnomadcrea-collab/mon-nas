@@ -777,13 +777,33 @@ function mesurerEnvoi(suivre) {
     x.send(corps);
   });
 }
-function optimiser() {
+// Test de vitesse Internet lancé par le NAS, avec l'historique pour comparer
+function testInternet() {
+  const nombre = v => v.toLocaleString("fr-FR", {maximumFractionDigits: v < 10 ? 1 : 0});
+  const recu = el("b", {class: "num"}, "–"), envoye = el("b", {class: "num"}, "–"), info = el("p", {class: "sous", role: "status"}, "Le test part du NAS, pas de cet appareil. Compte une trentaine de secondes."), erreur = el("p", {class: "erreur", role: "alert"}), passe = el("ul", {class: "coupures"});
+  const go = el("button", {type: "button", class: "bt cadre", async onclick() {
+    go.disabled = true; erreur.textContent = ""; recu.textContent = envoye.textContent = "…"; info.textContent = "Mesure en cours sur le NAS…";
+    try { montrer((await api("internet", {})).mesures); } catch (e) { recu.textContent = envoye.textContent = "–"; info.textContent = ""; erreur.textContent = e.message; }
+    go.disabled = false;
+  }}, "Tester Internet");
+  function montrer(l) {
+    const m = l[0];
+    if (!m) return;
+    recu.textContent = nombre(m.recu) + " Mbit/s"; envoye.textContent = nombre(m.envoye) + " Mbit/s";
+    info.textContent = `${m.delai ? `Temps de réponse : ${m.delai} ms. ` : ""}Hors de chez toi, tu peux récupérer tes fichiers à ${nombre(m.envoye / 8)} Mo/s au mieux.`;
+    passe.replaceChildren(...l.map(x => el("li", {}, el("span", {class: "num"}, `${nombre(x.recu)} / ${nombre(x.envoye)} Mbit/s`), el("span", {class: "sous num"}, [new Date(x.date * 1000).toLocaleString("fr-FR", {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"}), x.type, x.signal && `signal ${x.signal}`].filter(Boolean).join(", ")))));
+  }
+  api("internet").then(r => montrer(r.mesures)).catch(() => {});
+  return el("section", {class: "internet"}, el("h3", {}, "Vitesse Internet du NAS"), el("div", {class: "vitesses"}, el("div", {}, el("span", {class: "sous"}, "Réception"), recu), el("div", {}, el("span", {class: "sous"}, "Envoi"), envoye)), info, erreur, go, passe);
+}
+function optimiser(versInternet) {
   const valeur = el("p", {class: "signal num"}, "–"), detail = el("p", {class: "sous num"}, "Mesure en cours…"), jauge = el("i"), conseils = el("ul", {class: "notes"}), erreur = el("p", {class: "erreur", role: "alert"});
   const recu = el("b", {class: "num"}, "–"), envoye = el("b", {class: "num"}, "–"), bilan = el("p", {class: "sous"}, "Le test dure douze secondes et n'écrit rien sur tes disques.");
-  const go = el("button", {type: "button", class: "bt plein", onclick: tester}, "Tester la vitesse");
+  const go = el("button", {type: "button", class: "bt cadre", onclick: tester}, "Tester la vitesse"), internet = testInternet();
   const d = dialogue("Optimiser la liaison", el("div", {}, el("h2", {}, "Optimiser la liaison"), el("div", {class: "mesure"}, valeur, el("div", {class: "reglette"}, jauge), detail), conseils,
-    el("h3", {}, "Vitesse entre cet appareil et le NAS"), el("div", {class: "vitesses"}, el("div", {}, el("span", {class: "sous"}, "Du NAS vers ici"), recu), el("div", {}, el("span", {class: "sous"}, "D'ici vers le NAS"), envoye)), bilan, erreur,
-    el("div", {class: "actions"}, el("button", {type: "button", class: "bt", onclick: () => d.close()}, "Fermer"), go)), "large");
+    el("h3", {}, "Vitesse entre cet appareil et le NAS"), el("div", {class: "vitesses"}, el("div", {}, el("span", {class: "sous"}, "Du NAS vers ici"), recu), el("div", {}, el("span", {class: "sous"}, "D'ici vers le NAS"), envoye)), bilan, erreur, go, internet,
+    el("div", {class: "actions"}, el("button", {type: "button", class: "bt plein", onclick: () => d.close()}, "Fermer"))), "large");
+  if (versInternet) requestAnimationFrame(() => internet.scrollIntoView({block: "start"}));
   let vu = "", mesure = false;
   async function tester() {
     go.disabled = true; mesure = true; erreur.textContent = ""; recu.textContent = envoye.textContent = "–";
@@ -827,7 +847,7 @@ function voirConnexion() {
     const ts = x.tailscale;
     corps.replaceChildren(el("h2", {}, "Connexion du NAS"), el("ul", {class: "lignes-disques"},
       ligne(!!x.type && x.signal !== "faible", x.type || "Aucun réseau", [x.signal && `Signal ${x.signal}`, debitLien(x.debit), x.ip].filter(Boolean).join(", ") || "Vérifie le câble ou le Wi-Fi", el("button", {type: "button", class: "bt cadre", onclick: () => { d.close(); optimiser(); }}, x.type === "Wi-Fi" ? "Optimiser" : "Tester")),
-      ligne(x.internet, "Internet", x.internet ? "Connecté" : "Coupé. Vérifie la box."),
+      ligne(x.internet, "Internet", x.internet ? "Connecté" : "Coupé. Vérifie la box.", el("button", {type: "button", class: "bt cadre", onclick: () => { d.close(); optimiser(true); }}, "Tester")),
       ligne(ts ? ts.ok : null, "Accès à distance", !ts ? "Tailscale n'est pas installé" : !ts.ok ? ts.raison : ts.expire ? `Tailscale connecté, clé valable jusqu'au ${jour(ts.expire)}` : "Tailscale connecté, sans expiration"),
       ligne(x.https ? true : null, "Tableau de bord", x.https ? "Accès chiffré uniquement" : "Aussi accessible en http sur le réseau local"),
       ligne(x.temoin ? x.temoin_ok !== false : null, "Alerte hors ligne", !x.temoin ? "Pas encore configurée" : x.temoin_ok === false ? "Healthchecks ne répond pas" : "Active, avec Healthchecks", el("button", {type: "button", class: "bt cadre", onclick: regler}, x.temoin ? "Modifier" : "Configurer"))),
